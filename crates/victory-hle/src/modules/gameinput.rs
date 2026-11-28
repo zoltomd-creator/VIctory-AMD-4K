@@ -1,6 +1,6 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
+//! stand-in gamepad (`Keymap`). The keyboard is a device of its own
 //! too. A focused window also has a mouse. A poll thread records changes
 //! and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
@@ -69,25 +69,6 @@ const DEVICES: usize = MOUSE + 1;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
-
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
-];
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -186,26 +167,271 @@ fn mouse_camera_stick(prev: (f32, f32), dx: i32, dy: i32, sens: f32) -> ((f32, f
     ((sx, sy), (lift(sx), lift(sy)))
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
+/// One thing a key can press on the stand-in pad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target {
+    Button(u32),
+    LeftTrigger,
+    RightTrigger,
+    /// Stick axis 0..4 (LX, LY, RX, RY) and its direction (+1 or -1).
+    Axis(usize, f32),
+}
+
+/// Key names accepted in the keymap file and in `VICTORY_KEYS`.
+fn key_by_name(name: &str) -> Option<u8> {
+    let n = name.trim().to_ascii_lowercase();
+    let vk = match n.as_str() {
+        "space" => 0x20,
+        "enter" => 0x0D,
+        "esc" => 0x1B,
+        "tab" => 0x09,
+        "back" => 0x08,
+        "lshift" => 0xA0,
+        "rshift" => 0xA1,
+        "lctrl" => 0xA2,
+        "rctrl" => 0xA3,
+        "lalt" => 0xA4,
+        "up" => 0x26,
+        "down" => 0x28,
+        "left" => 0x25,
+        "right" => 0x27,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+            k.as_bytes()[0].to_ascii_uppercase()
         }
+        k => match k.strip_prefix('f').and_then(|d| d.parse::<u8>().ok()) {
+            Some(f @ 1..=12) => 0x70 + f - 1,
+            _ => return None,
+        },
     };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+    Some(vk)
+}
+
+/// `Some(None)` is "none" (unbind); `None` is an unknown name.
+fn target_by_name(name: &str) -> Option<Option<Target>> {
+    let t = match name.trim().to_ascii_uppercase().as_str() {
+        "NONE" => return Some(None),
+        "A" => Target::Button(A),
+        "B" => Target::Button(B),
+        "X" => Target::Button(X),
+        "Y" => Target::Button(Y),
+        "LB" => Target::Button(LEFT_SHOULDER),
+        "RB" => Target::Button(RIGHT_SHOULDER),
+        "LS" => Target::Button(LEFT_STICK),
+        "RS" => Target::Button(RIGHT_STICK),
+        "MENU" => Target::Button(MENU),
+        "VIEW" => Target::Button(VIEW),
+        "DUP" => Target::Button(UP),
+        "DDOWN" => Target::Button(DOWN),
+        "DLEFT" => Target::Button(LEFT),
+        "DRIGHT" => Target::Button(RIGHT),
+        "LT" => Target::LeftTrigger,
+        "RT" => Target::RightTrigger,
+        "LX-" => Target::Axis(0, -1.0),
+        "LX+" => Target::Axis(0, 1.0),
+        "LY-" => Target::Axis(1, -1.0),
+        "LY+" => Target::Axis(1, 1.0),
+        "RX-" => Target::Axis(2, -1.0),
+        "RX+" => Target::Axis(2, 1.0),
+        "RY-" => Target::Axis(3, -1.0),
+        "RY+" => Target::Axis(3, 1.0),
+        _ => return None,
+    };
+    Some(Some(t))
+}
+
+/// The two keyboard profiles: on foot, and driving (F7 switches).
+const FOOT: usize = 0;
+const DRIVE: usize = 1;
+
+/// Default bindings: the GTA V PC layout as Xbox pad inputs.
+const DEFAULT_KEYMAP: &str = "\
+[foot]
+W = LY+
+S = LY-
+A = LX-
+D = LX+
+LShift = A
+Space = X
+F = Y
+R = B
+Q = RB
+Tab = LB
+LCtrl = LS
+C = RS
+E = DRIGHT
+V = VIEW
+Esc = MENU
+P = MENU
+Up = DUP
+Down = DDOWN
+Left = DLEFT
+Right = DRIGHT
+I = RY+
+K = RY-
+J = RX-
+L = RX+
+Enter = A
+Back = B
+
+[drive]
+W = RT
+S = LT
+A = LX-
+D = LX+
+LShift = A
+Space = RB
+E = LS
+F = Y
+H = DRIGHT
+R = B
+C = RS
+V = VIEW
+Tab = LB
+Esc = MENU
+P = MENU
+Up = DUP
+Down = DDOWN
+Left = DLEFT
+Right = DRIGHT
+I = RY+
+K = RY-
+J = RX-
+L = RX+
+Enter = A
+Back = B
+";
+
+/// Key (virtual key) to pad targets, per profile.
+struct Keymap {
+    profiles: [Vec<Vec<Target>>; 2],
+}
+
+impl Keymap {
+    fn empty() -> Self {
+        Keymap { profiles: std::array::from_fn(|_| vec![Vec::new(); 256]) }
     }
+
+    fn defaults() -> Self {
+        let mut map = Keymap::empty();
+        map.apply(DEFAULT_KEYMAP);
+        map
+    }
+
+    /// Applies binding lines; returns how many were loaded and the bad lines.
+    fn apply(&mut self, text: &str) -> (usize, Vec<String>) {
+        let mut section = None;
+        let (mut loaded, mut bad) = (0, Vec::new());
+        for (n, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = match name.trim().to_ascii_lowercase().as_str() {
+                    "foot" => Some(FOOT),
+                    "drive" => Some(DRIVE),
+                    _ => {
+                        bad.push(format!("line {}: unknown section: {line}", n + 1));
+                        None
+                    }
+                };
+                continue;
+            }
+            let parsed = (|| {
+                let profile = section.ok_or("binding outside [foot]/[drive]")?;
+                let (key, targets) = line.split_once('=').ok_or("expected Key = Target")?;
+                let vk = key_by_name(key).ok_or("unknown key")?;
+                if vk == 0x76 || vk == 0x77 {
+                    return Err("F7 and F8 are reserved");
+                }
+                let mut list = Vec::new();
+                for t in targets.split('|') {
+                    if let Some(t) = target_by_name(t).ok_or("unknown target")? {
+                        list.push(t);
+                    }
+                }
+                Ok((profile, vk, list))
+            })();
+            match parsed {
+                Ok((profile, vk, list)) => {
+                    self.profiles[profile][usize::from(vk)] = list;
+                    loaded += 1;
+                }
+                Err(why) => bad.push(format!("line {}: {why}: {line}", n + 1)),
+            }
+        }
+        (loaded, bad)
+    }
+
+    /// The stand-in pad for the held keys under one profile.
+    fn pad(&self, keys: &[KeyState], profile: usize) -> PadState {
+        let mut pad = PadState::default();
+        let mut axes = [0.0_f32; 4];
+        for key in keys {
+            for target in &self.profiles[profile][usize::from(key.virtual_key)] {
+                match *target {
+                    Target::Button(bit) => pad.buttons |= bit,
+                    Target::LeftTrigger => pad.left_trigger = 1.0,
+                    Target::RightTrigger => pad.right_trigger = 1.0,
+                    Target::Axis(axis, sign) => axes[axis] += sign,
+                }
+            }
+        }
+        pad.left_x = axes[0].clamp(-1.0, 1.0);
+        pad.left_y = axes[1].clamp(-1.0, 1.0);
+        pad.right_x = axes[2].clamp(-1.0, 1.0);
+        pad.right_y = axes[3].clamp(-1.0, 1.0);
+        pad
+    }
+}
+
+/// The keymap: defaults plus the file `VICTORY_KEYMAP_FILE` (default
+/// `victory_keys.cfg`; missing means defaults), read once.
+static KEYMAP: LazyLock<Keymap> = LazyLock::new(|| {
+    let mut map = Keymap::defaults();
+    let path = std::env::var_os("VICTORY_KEYMAP_FILE").unwrap_or_else(|| "victory_keys.cfg".into());
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let (loaded, bad) = map.apply(&text);
+        for line in &bad {
+            tracing::warn!(file = ?path, "keymap: bad {line}");
+        }
+        tracing::info!(file = ?path, loaded, bad = bad.len(), "keymap file loaded");
+    }
+    map
+});
+
+/// Keyboard driving profile (F7): see `DEFAULT_KEYMAP` `[drive]`.
+static DRIVING: AtomicBool = AtomicBool::new(false);
+const VK_F7: u8 = 0x76;
+
+/// Whether F7 switches profiles (`VICTORY_DRIVING_TOGGLE=0` turns it off).
+fn driving_toggle_enabled() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_DRIVING_TOGGLE").is_none_or(|v| v != "0"));
+    *ENABLED
+}
+
+/// True once per F7 press (key-down edge); `was_down` keeps the last poll.
+fn f7_pressed(keys: &[KeyState], was_down: &mut bool) -> bool {
+    let down = keys.iter().any(|k| k.virtual_key == VK_F7);
+    let edge = down && !*was_down;
+    *was_down = down;
+    edge
+}
+
+fn track_driving_toggle(keys: &[KeyState], was_down: &mut bool) {
+    if f7_pressed(keys, was_down) && driving_toggle_enabled() {
+        let on = !DRIVING.fetch_xor(true, Ordering::Relaxed);
+        tracing::info!(driving = on, "keyboard driving mode toggled (F7): W/S drive the triggers");
+    }
+}
+
+fn fallback(keys: &[KeyState]) -> PadState {
+    fallback_with(keys, DRIVING.load(Ordering::Relaxed))
+}
+
+fn fallback_with(keys: &[KeyState], driving: bool) -> PadState {
+    KEYMAP.pad(keys, if driving { DRIVE } else { FOOT })
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -424,6 +650,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// F7 was down at the previous poll (driving mode toggles on the edge).
+    f7_down: bool,
 }
 
 pub struct Hub {
@@ -471,6 +699,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                f7_down: false,
             }),
             returned: Condvar::new(),
         }));
@@ -562,6 +791,7 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        track_driving_toggle(&keys, &mut self.f7_down);
         let stand_in = merged(fallback(&keys), mouse_pad);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
@@ -1301,11 +1531,11 @@ mod host {
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
             if slot == 0 {
-                for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
-                        pad.buttons |= button;
-                    }
-                }
+                let keys: Vec<KeyState> = scripted()
+                    .into_iter()
+                    .map(|virtual_key| KeyState { virtual_key, ..Default::default() })
+                    .collect();
+                pad.buttons |= super::fallback(&keys).buttons;
             }
             Some(pad)
         }
@@ -1485,20 +1715,7 @@ mod host {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;
-                let vk = match key.trim() {
-                    "Enter" => 0x0D,
-                    "Esc" => 0x1B,
-                    "Tab" => 0x09,
-                    "Back" => 0x08,
-                    "Up" => 0x26,
-                    "Down" => 0x28,
-                    "Left" => 0x25,
-                    "Right" => 0x27,
-                    k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                        k.as_bytes()[0].to_ascii_uppercase()
-                    }
-                    _ => return None,
-                };
+                let vk = super::key_by_name(key)?;
                 let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
                 let (from, to) = match at.split_once('-') {
                     Some((from, to)) => (time(from)?, time(to)?),
@@ -1828,7 +2045,7 @@ mod tests {
         register(hub, KEYBOARD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'N')];
         host.lock().unwrap().keys = keys.clone();
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
@@ -1848,13 +2065,82 @@ mod tests {
                 buttons: A,
                 left_y: 1.0,
                 right_x: 1.0,
-                right_trigger: 1.0,
                 ..Default::default()
             }
         );
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    fn pad_for(map: &Keymap, vks: &[u8], profile: usize) -> PadState {
+        let keys: Vec<KeyState> = vks.iter().map(|&vk| key(vk)).collect();
+        map.pad(&keys, profile)
+    }
+
+    #[test]
+    fn default_keymap_is_gta_v_on_foot_and_driving() {
+        let map = Keymap::defaults();
+        let mut copy = Keymap::empty();
+        let (loaded, bad) = copy.apply(DEFAULT_KEYMAP);
+        assert!(bad.is_empty() && loaded == 51, "{loaded} {bad:?}");
+        let foot = |v: &[u8]| pad_for(&map, v, FOOT);
+        let drive = |v: &[u8]| pad_for(&map, v, DRIVE);
+        assert_eq!(foot(&[b'W']).left_y, 1.0);
+        assert_eq!(foot(&[b'S']).left_y, -1.0);
+        assert_eq!(foot(&[b'W', b'S']).left_y, 0.0);
+        assert_eq!(foot(&[b'A']).left_x, -1.0);
+        assert_eq!(foot(&[b'W']).right_trigger, 0.0);
+        assert_eq!(drive(&[b'W']), PadState { right_trigger: 1.0, ..Default::default() });
+        assert_eq!(drive(&[b'S']), PadState { left_trigger: 1.0, ..Default::default() });
+        assert_eq!(drive(&[b'D']).left_x, 1.0);
+        assert_eq!(foot(&[0xA0]).buttons, A);
+        assert_eq!(drive(&[0xA0]).buttons, A);
+        assert_eq!(foot(&[0x20]).buttons, X);
+        assert_eq!(drive(&[0x20]).buttons, RIGHT_SHOULDER);
+        assert_eq!(foot(&[0xA2]).buttons, LEFT_STICK);
+        assert_eq!(foot(&[b'E']).buttons, RIGHT);
+        assert_eq!(drive(&[b'E']).buttons, LEFT_STICK);
+        assert_eq!(drive(&[b'H']).buttons, RIGHT);
+        assert_eq!(foot(&[0x0D]).buttons, A);
+        assert_eq!(drive(&[0x08]).buttons, B);
+        assert_eq!(foot(&[b'P']).buttons, MENU);
+        assert_eq!(foot(&[b'Z']), PadState::default());
+        assert_eq!(foot(&[b'L']).right_x, 1.0);
+    }
+
+    #[test]
+    fn keymap_lines_parse_override_and_reject() {
+        let mut map = Keymap::defaults();
+        let (loaded, bad) = map.apply(
+            "# comment\n[foot]\nW = LY+|RT # both\nLShift = none\nz = lt\nnope = A\nQ = bogus\nF7 = A\nbroken\n[nowhere]\n[drive]\nF5 = X\n",
+        );
+        assert_eq!(loaded, 4);
+        assert_eq!(bad.len(), 5, "{bad:?}");
+        let foot = pad_for(&map, &[b'W'], FOOT);
+        assert_eq!((foot.left_y, foot.right_trigger), (1.0, 1.0));
+        assert_eq!(pad_for(&map, &[0xA0], FOOT), PadState::default());
+        assert_eq!(pad_for(&map, &[0xA0], DRIVE).buttons, A);
+        assert_eq!(pad_for(&map, &[b'Z'], FOOT).left_trigger, 1.0);
+        assert_eq!(pad_for(&map, &[0x74], DRIVE).buttons, X);
+        assert_eq!(key_by_name("Space"), Some(0x20));
+        assert_eq!(key_by_name("lctrl"), Some(0xA2));
+        assert_eq!(key_by_name("F12"), Some(0x7B));
+        assert_eq!(key_by_name("F13"), None);
+    }
+
+    #[test]
+    fn f7_switches_profiles_once_per_press() {
+        let mut was = false;
+        let f7 = [key(VK_F7)];
+        assert!(f7_pressed(&f7, &mut was));
+        assert!(!f7_pressed(&f7, &mut was));
+        assert!(!f7_pressed(&[], &mut was));
+        assert!(f7_pressed(&f7, &mut was));
+        let w = [key(b'W')];
+        assert_eq!(fallback_with(&w, false).left_y, 1.0);
+        assert_eq!(fallback_with(&w, true).right_trigger, 1.0);
+        assert_eq!(fallback_with(&f7, false), PadState::default());
     }
 
     #[test]
