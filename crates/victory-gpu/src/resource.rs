@@ -2255,17 +2255,26 @@ pub(crate) fn let_go_idle() {
     // mapped, hot texture keeps the full cache
     // (`VICTORY_HOST_TEXTURE_SWEEP=0`: the card's rule alone).
     let host_idle = crate::residency::host_texture_idle_ms();
+    let card = match memory {
+        Some([budget, used, ..]) if keep => {
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            Some(crate::host::vram_keep(budget, used))
+        }
+        _ => None,
+    };
+    // While the card is past its keep line, the card's rule decides even
+    // when the PC is short of memory too (`VICTORY_SWEEP_CARD_FIRST`, on
+    // unless `=0`). On a 16 GB PC the PC's rule held at all times, and it
+    // takes only copies whose title memory is unmapped: at a scene change
+    // the card went to 106% of its budget with 2.4 GB of idle copies held
+    // by nothing left in place (run vab-on, 2026-11-29).
+    let card_pressed = card.is_some_and(|(_, most)| most != u64::MAX) && crate::toggled!("VICTORY_SWEEP_CARD_FIRST");
+    let host_idle = if card_pressed { None } else { host_idle };
     let (idle_ms, most) = match host_idle {
         Some(ms) => (ms, u64::MAX),
-        None => match memory {
-            Some([budget, used, ..]) if keep => {
-                let used = used.saturating_sub(crate::pool::texture_room())
-                    + crate::shadow::card_room_kept()
-                    + targets_room_kept();
-                crate::host::vram_keep(budget, used)
-            }
-            _ => (crate::host::vram_idle_ms(memory), u64::MAX),
-        },
+        None => card.unwrap_or_else(|| (crate::host::vram_idle_ms(memory), u64::MAX)),
     };
     if most == 0 {
         return;
