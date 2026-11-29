@@ -101,7 +101,28 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// Where the depth of the resolve `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`
+/// (`34fb51b8a0312e82`) is: the view at [`DEPTH`] is its stencil plane (the
+/// program reads its second channel) and it tests the view here against 0
+/// for the sky.
+pub(crate) const TRUE_DEPTH: (u8, u32) = (0, 688);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
+/// Whether the resolve's depth is looked for at [`TRUE_DEPTH`] first
+/// (`VICTORY_AMBIENT_TRUE_DEPTH=1`; off by default: [`DEPTH`] alone, as
+/// before). With it, a resolve whose view there is a depth plane of a
+/// single-sample 2D texture of the image's size gives the passes that one;
+/// any other keeps [`DEPTH`].
+///
+/// Why: where [`DEPTH`] holds the stencil plane the passes read no depth:
+/// every point is taken for 1,000 m away (no shade in creases, every cell
+/// weighed alike; little or no stand-in light on the ground). Read off one
+/// program by edsuuu/VI-BR-PORT 783b2e1 and ported by mandy 326028745, which
+/// keeps it off as not measured (it changes the picture).
+pub(crate) fn true_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_TRUE_DEPTH").is_some_and(|v| v == "1"))
+}
+
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where `CS_UpdateHistory` writes the title's reflections for the last time

@@ -1001,6 +1001,19 @@ macro_rules! once {
     }};
 }
 
+/// Whether a shader view description reads a texture's depth plane (plain
+/// 2D, plane 0, not a stencil format): the one view the ambient resolve's
+/// stand-in may take for depth at `ambient::TRUE_DEPTH`.
+fn is_depth_srv(desc: &[u32; 10]) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_X24_TYPELESS_G8_UINT, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT};
+    let format = crate::resource::pc_format(desc[0]) as i32;
+    // In a Texture2D SRV, the union starts at word 4 and PlaneSlice is word 6.
+    desc[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32
+        && desc[6] == 0
+        && format != DXGI_FORMAT_X32_TYPELESS_G8X24_UINT.0
+        && format != DXGI_FORMAT_X24_TYPELESS_G8_UINT.0
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -3330,7 +3343,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, Role, ScrubKind, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, Role, ScrubKind, TRUE_DEPTH, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3402,16 +3415,21 @@ impl State {
             }
             return scrubbed;
         }
-        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+        // `depth_plane`: the shader view must read a texture's depth plane
+        // (placed textures resolved first), not its stencil plane
+        // (`VICTORY_AMBIENT_TRUE_DEPTH`).
+        let entry = |kind: ResourceType, (slot, offset): (u8, u32), depth_plane: bool| {
             t.used.iter().find(|u| {
                 u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
             })?;
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return None;
             };
-            let resource = match (kind, crate::descriptor::view(table + u64::from(offset) * 4)?) {
-                (ResourceType::Srv, View::Shader(r, _))
-                | (ResourceType::Uav, View::Unordered(r, ..)) => r,
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = if depth_plane { crate::descriptor::host::placed_texture(&view).unwrap_or(view) } else { view };
+            let resource = match (kind, view) {
+                (ResourceType::Srv, View::Shader(r, desc)) if !depth_plane || desc.as_ref().is_none_or(is_depth_srv) => r,
+                (ResourceType::Uav, View::Unordered(r, ..)) => r,
                 _ => return None,
             };
             let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
@@ -3430,13 +3448,30 @@ impl State {
             Role::Reflections => REFLECTIONS,
             Role::ScrubHdr => unreachable!(),
         };
-        let Some((of, image)) = entry(ResourceType::Uav, at) else {
+        let Some((of, image)) = entry(ResourceType::Uav, at, false) else {
             once!(?role, "no stand-in for the indirect light: missing image UAV");
             return false;
         };
         let depth = match role {
             Role::Resolve => {
-                let Some((seen, depth)) = entry(ResourceType::Srv, DEPTH) else {
+                // (`VICTORY_AMBIENT_TRUE_DEPTH=1`: the view the depth was found
+                // at in the resolve of the prison scene, where this resolve
+                // has a depth plane of the image's size there.)
+                let other = crate::ambient::true_depth()
+                    .then(|| entry(ResourceType::Srv, TRUE_DEPTH, true))
+                    .flatten()
+                    .filter(|(seen, _)| {
+                        seen.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && seen.SampleDesc.Count == 1
+                            && (seen.Width, seen.Height) == (of.Width, of.Height)
+                    });
+                if other.is_some() {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::info!("the indirect light's stand-in reads depth at table offset 688 (VICTORY_AMBIENT_TRUE_DEPTH=1)")
+                    });
+                }
+                let Some((seen, depth)) = other.or_else(|| entry(ResourceType::Srv, DEPTH, false)) else {
                     once!(?role, "no stand-in for the indirect light: missing depth SRV");
                     return false;
                 };
@@ -5622,7 +5657,27 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{is_depth_srv, staging_budget_per_frame};
+
+    #[test]
+    fn depth_srv_checks_the_plane_not_the_number_of_levels() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_X24_TYPELESS_G8_UINT};
+
+        let mut desc = [0; 10];
+        desc[0] = DXGI_FORMAT_R24_UNORM_X8_TYPELESS.0 as u32;
+        desc[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+        desc[5] = 1;
+        assert!(is_depth_srv(&desc));
+        desc[6] = 1;
+        assert!(!is_depth_srv(&desc));
+        desc[6] = 0;
+        desc[0] = DXGI_FORMAT_X24_TYPELESS_G8_UINT.0 as u32;
+        assert!(!is_depth_srv(&desc));
+        desc[0] = DXGI_FORMAT_R24_UNORM_X8_TYPELESS.0 as u32;
+        desc[1] = D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32;
+        assert!(!is_depth_srv(&desc));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
