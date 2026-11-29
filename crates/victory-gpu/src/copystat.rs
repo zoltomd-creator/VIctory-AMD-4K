@@ -852,6 +852,15 @@ fn log_memory() {
             crate::resource::MADE_AFTER_NO_ROOM.load(Relaxed),
         );
     }
+    {
+        let [copies, bytes] = crate::resource::host_pressure_reclaimed();
+        let [blocks, block_bytes] = crate::pool::let_go();
+        tracing::info!(
+            "host memory reclamation since the start (VICTORY_HOST_TEXTURE_SWEEP=0 off): {copies} unmapped texture copies let go under host pressure ({:.0} MB); {blocks} empty pool blocks let go to Windows ({:.0} MB)",
+            mb(bytes),
+            mb(block_bytes)
+        );
+    }
     let kept = crate::pipeline::kept();
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \

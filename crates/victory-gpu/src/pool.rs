@@ -53,7 +53,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // not at the pool's next allocation.)
     let pressure = crate::residency::pressured();
     let vram_high = memory.is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 88);
-    let limit = if pressure || vram_high { 0 } else { spares(memory, crate::host::keep_freed()) };
+    // The PC's own memory is short (`VICTORY_HOST_TEXTURE_SWEEP`): no more
+    // than [`SPARE`] empty blocks, and one of staging.
+    let host_low = crate::residency::host_room_low();
+    let limit = if pressure || vram_high {
+        0
+    } else if host_low {
+        SPARE
+    } else {
+        spares(memory, crate::host::keep_freed())
+    };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
@@ -62,6 +71,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if pressure || crate::residency::critical_commit() {
             0
+        } else if host_low {
+            1
         } else {
             limit.min(STAGING_KEPT)
         };
@@ -74,6 +85,14 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
+}
+
+/// Empty blocks let go to Windows, and their bytes, since the start (both
+/// pools: a texture block and a staging block are the PC's memory alike).
+static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn let_go() -> [u64; 2] {
+    [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed)]
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -456,6 +475,8 @@ impl<B: Clone> Pool<B> {
                     spare += 1;
                     if spare > most {
                         *block = None;
+                        LET_GO[0].fetch_add(1, Ordering::Relaxed);
+                        LET_GO[1].fetch_add(BLOCK, Ordering::Relaxed);
                     }
                 }
             }

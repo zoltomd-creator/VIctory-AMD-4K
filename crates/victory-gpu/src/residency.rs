@@ -207,6 +207,45 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
+/// How long host copies of placed textures whose title memory is no longer
+/// mapped may stay cached, when the PC's own memory is tight: 5 s below a
+/// quarter of RAM (at most 16 GiB left), however little is left. `None`: enough
+/// host memory (or no sample: `VICTORY_RESIDENCY=1` takes them), keep the
+/// card's rule.
+///
+/// The card's rule ([`crate::host::vram_keep`]) only looks at VRAM; on a 64 GB
+/// host with 14 GB left it kept 12.8 GB of host textures, 5.2 GB of them for
+/// title memory that was unmapped. Only unmapped copies are taken, so mapped,
+/// hot textures keep the full cache (upstream VIctory-NVIDIA 91cd117).
+/// `VICTORY_HOST_TEXTURE_SWEEP=0` restores the card-only rule.
+pub(crate) fn host_texture_idle_ms() -> Option<u64> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HOST_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    host_texture_idle_for(headroom()?, total_physical())
+}
+
+/// Whether the PC's memory is tight enough for [`host_texture_idle_ms`].
+pub(crate) fn host_room_low() -> bool {
+    host_texture_idle_ms().is_some()
+}
+
+fn total_physical() -> u64 {
+    static TOTAL: OnceLock<u64> = OnceLock::new();
+    *TOTAL.get_or_init(|| memory_status().map_or(0, |s| s.ullTotalPhys))
+}
+
+fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
+    if total == 0 {
+        return None;
+    }
+    let line = (total / 4).min(16 * GIB);
+    // Always 5 s: the 1 s rule under 8 GiB of the original port is too
+    // aggressive for a 16 GB PC, where headroom is routinely under 8 GiB.
+    if head < line { Some(5_000) } else { None }
+}
+
 /// True when OS commit headroom is critically low (< 1.5 GiB, or < 768 MiB on
 /// 16 GiB RAM hosts) or an allocation just failed with `E_OUTOFMEMORY`,
 /// requiring emergency throttling.
@@ -287,5 +326,18 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn host_texture_idle_follows_host_commit_not_only_the_card() {
+        assert_eq!(host_texture_idle_for(20 * GIB, 64 * GIB), None);
+        assert_eq!(host_texture_idle_for(16 * GIB, 64 * GIB), None);
+        assert_eq!(host_texture_idle_for(15 * GIB, 64 * GIB), Some(5_000));
+        assert_eq!(host_texture_idle_for(8 * GIB, 64 * GIB), Some(5_000));
+        assert_eq!(host_texture_idle_for(7 * GIB, 64 * GIB), Some(5_000));
+        assert_eq!(host_texture_idle_for(GIB, 16 * GIB), Some(5_000));
+        assert_eq!(host_texture_idle_for(9 * GIB, 32 * GIB), None);
+        assert_eq!(host_texture_idle_for(7 * GIB, 32 * GIB), Some(5_000));
+        assert_eq!(host_texture_idle_for(GIB, 0), None);
     }
 }
