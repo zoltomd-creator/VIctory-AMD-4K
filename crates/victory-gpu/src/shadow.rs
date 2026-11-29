@@ -77,9 +77,11 @@ pub(crate) struct Shadow {
     used: AtomicU64,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     asked: [AtomicU64; 2],
     /// Asks for the copy that gave no length (root views: they read from
     /// their address to the copy's end, whatever lies there).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
@@ -1104,7 +1106,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -3454,7 +3456,7 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         loose
             .values()
             .map(|s| {
@@ -3478,7 +3480,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
@@ -3724,7 +3726,7 @@ pub(crate) fn let_go_idle() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -5050,42 +5052,75 @@ impl Shadow {
             return 0;
         }
         let base = self.start as usize / PAGE;
-        let mut writes = written.iter().peekable();
+        let first_page = from / PAGE;
+        let last = (to - 1) / PAGE;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         let mut again_at: Vec<(usize, u64)> = Vec::new();
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
+        if ranged != 0 {
+            // Fast O(written.len()) path: every page in `from..to` already has
+            // `taken >= ranged > 0`, so only pages present in `written` with
+            // `write > taken` can be stale.
+            let mut run_end = 0usize;
+            for &(page, write) in written {
+                if page < first_page || page > last {
+                    continue;
                 }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                let again = taken != 0;
-                if again {
+                let at = &mut copied[page - base];
+                let taken = (*at).max(ranged);
+                if write > taken {
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        *at = now;
+                    }
                     again_at.push((page, taken));
+                    if let Some((first_p, _)) = run {
+                        if page != run_end {
+                            runs.push(((first_p * PAGE).max(from), (run_end * PAGE).min(to), true));
+                            run = Some((page, true));
+                        }
+                    } else {
+                        run = Some((page, true));
+                    }
+                    run_end = page + 1;
                 }
-                if let Some((first, known)) = run
-                    && known != again
-                {
-                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-                    run = None;
-                }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
             }
-        }
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+            if let Some((first_p, _)) = run {
+                runs.push(((first_p * PAGE).max(from), (run_end * PAGE).min(to), true));
+            }
+        } else {
+            let mut writes = written.iter().peekable();
+            for page in first_page..=last {
+                let write = match writes.peek() {
+                    Some(&&(p, w)) if p == page => {
+                        writes.next();
+                        w
+                    }
+                    _ => 0,
+                };
+                let at = &mut copied[page - base];
+                let taken = *at;
+                if taken == 0 || write > taken {
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        *at = now;
+                    }
+                    let again = taken != 0;
+                    if again {
+                        again_at.push((page, taken));
+                    }
+                    if let Some((first_p, known)) = run
+                        && known != again
+                    {
+                        runs.push(((first_p * PAGE).max(from), (page * PAGE).min(to), known));
+                        run = None;
+                    }
+                    run.get_or_insert((page, again));
+                } else if let Some((first_p, known)) = run.take() {
+                    runs.push(((first_p * PAGE).max(from), (page * PAGE).min(to), known));
+                }
+            }
+            if let Some((first_p, known)) = run {
+                runs.push(((first_p * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+            }
         }
         drop(copied);
         if runs.is_empty() {
@@ -6068,8 +6103,8 @@ pub(crate) fn buffers_removed() -> u64 {
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 4096;
 /// O(1) direct-mapped 4 MiB cell cache for non-overlapping loose windows and
-/// buffers contained in a single cell (zero linear scan on miss).
-const FOUND_CELLS_LEN: usize = 64;
+/// buffers contained in a single cell (512 cells = 16 KiB, fits in L1D and covers 2 GiB).
+const FOUND_CELLS_LEN: usize = 512;
 
 /// An ask (address, bytes, any), the count of changes it was answered at, and the
 /// answer.
@@ -6080,6 +6115,10 @@ type FoundRange = (u64, u64, u64, std::sync::Weak<Shadow>);
 struct FoundCache {
     exact: Vec<Found>,
     cells: [FoundRange; FOUND_CELLS_LEN],
+    /// 512-byte L1D range cache for large non-overlapping registered title
+    /// buffers (`>= 32 MiB`, e.g. 64–512 MiB GPU heaps) that exceed `cells`' 8-cell limit.
+    big: [FoundRange; 16],
+    big_next: usize,
 }
 
 impl FoundCache {
@@ -6087,6 +6126,8 @@ impl FoundCache {
         Self {
             exact: Vec::new(),
             cells: [const { (0, 0, 0, std::sync::Weak::new()) }; FOUND_CELLS_LEN],
+            big: [const { (0, 0, 0, std::sync::Weak::new()) }; 16],
+            big_next: 0,
         }
     }
 }
@@ -6111,49 +6152,68 @@ fn found_at(address: u64, len: u64, any: bool) -> usize {
 #[inline]
 fn found_cell_at(address: u64) -> usize {
     let cell = address / WINDOW;
-    ((cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize
+    ((cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 55) as usize
 }
 
 #[inline]
-fn note_found_window(shadow: &Shadow, address: u64, len: u64) {
+fn note_found_window(shadow: &Shadow, address: u64, len: u64, touch_used: bool) {
     if shadow.window {
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
+        if touch_used {
+            let now = crate::host::moment();
+            if shadow.used.load(Ordering::Relaxed) != now {
+                shadow.used.store(now, Ordering::Relaxed);
+            }
         }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            if shadow.asked[0].load(Ordering::Relaxed) > address {
+                shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+            }
+            let end = address.saturating_add(len.max(1));
+            if shadow.asked[1].load(Ordering::Relaxed) < end {
+                shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+            }
+            if len <= 1 {
+                shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        let end = address.saturating_add(len.max(1));
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if len <= 1 {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (address, len);
     }
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
 #[inline]
-fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn found(address: u64, len: u64, any: bool, touch_used: bool) -> Option<Arc<Shadow>> {
     let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let end = address.checked_add(len.max(1))?;
     let shadow = FOUND_CACHE.with(|c| {
         let c = c.borrow();
+        // Check L1-resident 512-entry 4 MiB cell cache first, then 16-entry big-buffer cache.
+        if !(any && fine()) {
+            let (start, r_end, at, weak) = &c.cells[found_cell_at(address)];
+            if *at == changed && address >= *start && end <= *r_end {
+                if let Some(shadow) = weak.upgrade() {
+                    return Some(shadow);
+                }
+            }
+            for (start, r_end, at, weak) in &c.big {
+                if *at == 0 {
+                    break;
+                }
+                if *at == changed && address >= *start && end <= *r_end {
+                    if let Some(shadow) = weak.upgrade() {
+                        return Some(shadow);
+                    }
+                }
+            }
+        }
         if let Some((a, n, kind, at, shadow)) = c.exact.get(found_at(address, len, any))
             && (*a, *n, *kind, *at) == (address, len, any, changed)
-            && let Some(shadow) = shadow.upgrade()
         {
-            return Some(shadow);
+            return shadow.upgrade();
         }
-        if any && fine() {
-            return None;
-        }
-        let end = address.checked_add(len.max(1))?;
-        let (start, r_end, at, weak) = &c.cells[found_cell_at(address)];
-        (*at == changed && address >= *start && end <= *r_end)
-            .then(|| weak.upgrade())
-            .flatten()
+        None
     })?;
     // `Weak::upgrade` performs an AcqRel atomic RMW (full barrier on x86-64);
     // re-checking `BUFFERS_CHANGED` with Acquire verifies no eviction raced
@@ -6161,7 +6221,7 @@ fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if BUFFERS_CHANGED.load(Ordering::Acquire) != changed {
         return None;
     }
-    note_found_window(&shadow, address, len);
+    note_found_window(&shadow, address, len, touch_used);
     Some(shadow)
 }
 
@@ -6176,17 +6236,35 @@ fn remember(address: u64, len: u64, any: bool, changed: u64, shadow: &Arc<Shadow
     });
 }
 
-/// Remembers a whole non-overlapping `[start, end)` range in O(1) cell cache.
+/// Remembers a whole non-overlapping `[start, end)` range in O(1) cell cache
+/// (or in `big` when `>= 32 MiB`).
 fn remember_range(start: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
     let first_cell = start / WINDOW;
     let last_cell = end.saturating_sub(1) / WINDOW;
     if last_cell.saturating_sub(first_cell) >= 8 {
+        FOUND_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            for entry in &mut c.big {
+                if entry.0 == start && entry.1 == end {
+                    entry.2 = changed;
+                    entry.3 = Arc::downgrade(shadow);
+                    return;
+                }
+                if entry.2 == 0 {
+                    *entry = (start, end, changed, Arc::downgrade(shadow));
+                    return;
+                }
+            }
+            let idx = c.big_next & 15;
+            c.big_next = c.big_next.wrapping_add(1);
+            c.big[idx] = (start, end, changed, Arc::downgrade(shadow));
+        });
         return;
     }
     FOUND_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         for cell in first_cell..=last_cell {
-            let idx = ((cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize;
+            let idx = ((cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 55) as usize;
             c.cells[idx] = (start, end, changed, Arc::downgrade(shadow));
         }
     });
@@ -6271,7 +6349,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
 }
@@ -6280,7 +6358,13 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false, true)
+}
+
+/// Non-touching [`find`] used by background heap sweeps (`heap_buffer_pass`)
+/// so scanning idle descriptor slots does not falsely bump `Shadow::used`.
+pub(crate) fn find_quiet(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    lookup(address, len, false, false)
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -6305,7 +6389,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true, true)
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -6314,9 +6398,9 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, any: bool, touch_used: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len, any) {
+    if quick && let Some(shadow) = found(address, len, any, touch_used) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
@@ -6356,7 +6440,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                             .all(|(_, e)| e.end <= cell)
                 };
                 drop(map);
-                let shadow = loose(address, end, len <= 1, any)?;
+                let shadow = loose(address, end, len <= 1, any, touch_used)?;
                 if quick {
                     remember(address, len, any, changed, &shadow);
                     if cell_clear && shadow.window && shadow.len == WINDOW {
@@ -6376,7 +6460,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, touch_used);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -6577,7 +6661,7 @@ fn fine() -> bool {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
 }
 
@@ -6682,24 +6766,29 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, touch_used: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
+        if touch_used {
+            let now = crate::host::moment();
+            if shadow.used.load(Ordering::Relaxed) != now {
+                shadow.used.store(now, Ordering::Relaxed);
+            }
         }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            if shadow.asked[0].load(Ordering::Relaxed) > address {
+                shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+            }
+            if shadow.asked[1].load(Ordering::Relaxed) < end {
+                shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+            }
+            if unsized_ask {
+                shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+            }
         }
     };
     // Compute target window bounds under shared read lock (or return hit immediately).
@@ -6937,6 +7026,10 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
     if !inserted {
         drop(candidate);
     }
+    // Evicted entries had `Arc::strong_count == 1 && references(&buffer) == 1`,
+    // so no `ListViews`, `MirrorCache`, or `HostList` holds any of them — do NOT
+    // bump `BUFFERS_REMOVED` (which used to wipe every thread's descriptor cache
+    // ~once per frame).
     for old in evicted {
         crate::host::retire(old);
     }

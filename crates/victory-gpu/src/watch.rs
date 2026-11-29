@@ -54,9 +54,18 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// 1 MiB sub-block granularity (`16 * 64 KiB`) for O(1) clean-range skipping
+/// in [`Notes::each_since`] without walking historical `BTreeMap` entries.
+const BLOCK_MAX_SHIFT: u32 = 4;
+
 impl Shard {
     const fn new() -> Shard {
-        Shard { written: BTreeMap::new(), parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()) }
+        Shard {
+            written: BTreeMap::new(),
+            max_write: 0,
+            block_max: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        }
     }
 
     /// Page `page` was found written by asking `now`: the parts in `parts`
@@ -67,8 +76,27 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.get(&page).copied().unwrap_or(0);
-        self.written.insert(page, before.max(now));
+        let before = match self.written.entry(page) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let prev = *e.get();
+                if now > prev {
+                    *e.get_mut() = now;
+                }
+                prev
+            }
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(now);
+                0
+            }
+        };
+        if now > self.max_write {
+            self.max_write = now;
+        }
+        let blk = page >> BLOCK_MAX_SHIFT;
+        let bm = self.block_max.entry(blk).or_insert(0);
+        if now > *bm {
+            *bm = now;
+        }
         if parts == WHOLE || !parts_on() {
             if now >= before {
                 self.parts.remove(&page);
@@ -133,6 +161,11 @@ struct Notes([RwLock<Shard>; SHARDS]);
 struct Shard {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Highest asking number ever noted in this shard (O(1) skip for clean buffers).
+    max_write: u64,
+    /// Per-1-MiB (`page >> BLOCK_MAX_SHIFT`) highest asking number in this shard,
+    /// so static buffers near hot ring buffers still skip `BTreeMap::range` in O(1).
+    block_max: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -171,22 +204,79 @@ impl Notes {
     }
 
     /// The notes of pages `[first, last)` in page order, `each` of them
-    /// until it says no: whether it never did. A part at a time.
-    fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
-        match pieces(first, last) {
-            Some(pieces) => pieces.into_iter().all(|(from, to)| {
-                let s = self.read(shard_of(from));
-                s.written.range(from..to).all(|(&p, &w)| each(p, w))
-            }),
-            None => {
-                let mut all: Vec<(usize, u64)> = Vec::new();
-                for shard in 0..SHARDS {
-                    all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
-                }
-                all.sort_unstable();
-                all.into_iter().all(|(p, w)| each(p, w))
-            }
+    /// until it says no: whether it never did. A part at a time, zero heap
+    /// allocation when spanning fewer than `SHARDS` chunks.
+    fn each(&self, first: usize, last: usize, each: impl FnMut(usize, u64) -> bool) -> bool {
+        self.each_since(first, last, 0, each)
+    }
+
+    /// Like [`Notes::each`], but may skip any page whose write stamp is `<= min_taken`
+    /// in O(1) via shard `max_write` and 1 MiB `block_max` high-water marks.
+    fn each_since(
+        &self,
+        first: usize,
+        last: usize,
+        min_taken: u64,
+        mut each: impl FnMut(usize, u64) -> bool,
+    ) -> bool {
+        if first >= last {
+            return true;
         }
+        let first_chunk = first >> SHARD_SHIFT;
+        let last_chunk = (last - 1) >> SHARD_SHIFT;
+        if last_chunk - first_chunk < SHARDS {
+            let mut cur = first;
+            while cur < last {
+                let next = ((cur >> SHARD_SHIFT) + 1) << SHARD_SHIFT;
+                let to = next.min(last);
+                let s = self.read(shard_of(cur));
+                if min_taken != 0 {
+                    if s.max_write <= min_taken {
+                        cur = to;
+                        continue;
+                    }
+                    let first_blk = cur >> BLOCK_MAX_SHIFT;
+                    let last_blk = (to - 1) >> BLOCK_MAX_SHIFT;
+                    let mut run_start: Option<usize> = None;
+                    for blk in first_blk..=last_blk {
+                        let dirty = s.block_max.get(&blk).is_some_and(|&m| m > min_taken);
+                        if dirty {
+                            let b_start = (blk << BLOCK_MAX_SHIFT).max(cur);
+                            run_start.get_or_insert(b_start);
+                        } else if let Some(rs) = run_start.take() {
+                            let re = (blk << BLOCK_MAX_SHIFT).min(to);
+                            if !s.written.range(rs..re).all(|(&p, &w)| w <= min_taken || each(p, w)) {
+                                return false;
+                            }
+                        }
+                    }
+                    if let Some(rs) = run_start
+                        && !s.written.range(rs..to).all(|(&p, &w)| w <= min_taken || each(p, w))
+                    {
+                        return false;
+                    }
+                } else if !s.written.range(cur..to).all(|(&p, &w)| each(p, w)) {
+                    return false;
+                }
+                cur = to;
+            }
+            return true;
+        }
+        let mut all: Vec<(usize, u64)> = Vec::new();
+        for shard in 0..SHARDS {
+            let s = self.read(shard);
+            if min_taken != 0 && s.max_write <= min_taken {
+                continue;
+            }
+            all.extend(
+                s.written
+                    .range(first..last)
+                    .filter(|&(_, &w)| w > min_taken)
+                    .map(|(&p, &w)| (p, w)),
+            );
+        }
+        all.sort_unstable();
+        all.into_iter().all(|(p, w)| each(p, w))
     }
 
     /// The notes of pages `[first, last)` in page order. A part at a time.
@@ -623,6 +713,52 @@ impl Drop for Asking {
     }
 }
 
+/// Multiple disjoint page ranges held atomically in [`ASKING`] until dropped:
+/// lets [`ask_by_reservation`] hold ONLY its private buffer spans instead of
+/// `0..usize::MAX`, so unrelated texture refreshes and `VICTORY_HEAP_SYNC` on
+/// view memory never stall `victory-submit` (nor vice versa).
+struct AskingMany(Vec<(usize, usize)>);
+
+impl AskingMany {
+    fn hold(spans: Vec<(usize, usize)>) -> AskingMany {
+        if spans.is_empty() {
+            return AskingMany(spans);
+        }
+        let overlaps = |held: &[(usize, usize)]| {
+            held.iter()
+                .any(|&(a, b)| spans.iter().any(|&(f, l)| a < l && f < b))
+        };
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if overlaps(&held) {
+            held = waited(0, || {
+                let mut held = held;
+                while overlaps(&held) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&spans);
+        AskingMany(spans)
+    }
+}
+
+impl Drop for AskingMany {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        for &span in &self.0 {
+            if let Some(i) = held.iter().position(|&r| r == span) {
+                held.swap_remove(i);
+            }
+        }
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -770,11 +906,22 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
-/// Ranges of one submission closer than this are asked about together:
-/// walking the pages between them costs less than another kernel call (a
-/// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
+/// Ranges of one submission closer than this are asked about together inside
+/// one private reservation. Larger gaps (8–32 MiB) sweep unrelated hot title
+/// pages into `ResetWriteWatch`, triggering `MiMakePteClean` + `KiPageFault` /
+/// `MiValidFault` storms on title threads. Default 256 KiB (`VICTORY_ASK_GAP_KB`).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let kb = std::env::var("VICTORY_ASK_GAP_KB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(256)
+            .min(64 << 10);
+        (kb << 10) / PAGE
+    })
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// Asks the kernel about many ranges `(start, end)` at once, before the
@@ -1068,6 +1215,11 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let spent = crate::timeline::span("asking: ahead");
     ask_once_end();
+    if ask_reservation() {
+        ask_by_reservation(ranges);
+        spent.end();
+        return;
+    }
     // Fused single-pass ask_once: merges nearby runs AND asks standalone/split
     // ranges in ONE `spread_each` dispatch, ONE `note_shared`, and ONE
     // `journal_mut()` under a single `Asking::hold_all()` guard.
@@ -1202,6 +1354,278 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
     j.ahead.set(ahead);
     spent.end();
+}
+
+/// Whether [`ask_once`] asks once per memory reservation (`VICTORY_ASK_RESERVATION=0`
+/// restores the legacy gap-merged asking). Ported from ScarlettPort #710 and fused
+/// with parallel [`spread_each`] execution.
+pub(crate) fn ask_reservation() -> bool {
+    crate::toggled!("VICTORY_ASK_RESERVATION")
+}
+
+/// View memory the guards hold already, read-only by our hand or known a view:
+/// the kernel keeps no written pages of it and would refuse.
+fn skip_view(first: usize, last: usize) -> bool {
+    light() && (PROTECTED.any(first, last) || VIEWS.any(first, last))
+}
+
+/// Monotonic generation bumped whenever title virtual memory is remapped,
+/// unmapped, or freed, invalidating [`RES_CACHE`].
+static RES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Cached reservation spans (`base_page -> (end_page, watched)`), populated via
+/// `QueryVirtualMemoryInformation` inside [`ask_by_reservation`]. A private
+/// reservation without `MEM_WRITE_WATCH` that fails a single-piece `GetWriteWatch`
+/// is flipped to `watched = false` instead of wiping the whole cache.
+static RES_CACHE: Mutex<(u64, BTreeMap<usize, (usize, bool)>)> = Mutex::new((0, BTreeMap::new()));
+
+/// The reservation holding page `page`: `(base_page, end_page, private)`.
+/// `None` if Windows does not say.
+fn reservation_of(page: usize) -> Option<(usize, usize, bool)> {
+    use windows_sys::Win32::System::Memory::{
+        MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain old data, filled by the query below.
+    let mut info: WIN32_MEMORY_REGION_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the query reads an address and fills our structure.
+    let ok = unsafe {
+        QueryVirtualMemoryInformation(
+            GetCurrentProcess(),
+            (page * PAGE) as *const _,
+            MemoryRegionInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info),
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    if !ok {
+        return None;
+    }
+    let base = (info.AllocationBase as usize) / PAGE;
+    let end = (info.AllocationBase as usize).checked_add(info.RegionSize)? / PAGE;
+    // SAFETY: filled by the query; bit 0 of the flags is "private".
+    let private = unsafe { info.Anonymous.Flags } & 1 != 0;
+    Some((base, end, private))
+}
+
+fn cached_reservation_of(
+    cache: &mut BTreeMap<usize, (usize, bool)>,
+    page: usize,
+) -> Option<(usize, usize, bool)> {
+    if let Some((&base, &(end, watched))) = cache.range(..=page).next_back()
+        && page < end
+    {
+        return Some((base, end, watched));
+    }
+    let (base, end, private) = reservation_of(page)?;
+    if end > base {
+        cache.insert(base, (end, private));
+    }
+    Some((base, end, private))
+}
+
+/// Whether `next` (pages) is asked in one call with the group `[first, last)`:
+/// close enough by [`AHEAD_GAP`] or by the smaller of the two's sizes, and not
+/// over `max_span` in all.
+fn joins_in(first: usize, last: usize, next: (usize, usize), max_span: usize) -> bool {
+    last.max(next.1) - first <= max_span && next.0.saturating_sub(last) <= ahead_gap()
+}
+
+/// [`ask_once`] grouped per private write-watched reservation so no
+/// `GetWriteWatch` call crosses a reservation boundary or asks mapped/view
+/// memory, executed in parallel via [`spread_each`]. Only requested ranges
+/// (not gaps) stand as answered in `Ahead`.
+fn ask_by_reservation(ranges: &[(usize, usize)]) {
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !skip_view(first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK)))
+        .collect();
+    if pieces.len() > 1 {
+        pieces.sort_unstable();
+        pieces.dedup();
+    }
+    let do_spread = spread();
+    let max_span = if do_spread { ask_split_pages() } else { AHEAD_MAX };
+    enum ResJob {
+        /// `(piece_range, first, last, res_base)`
+        Group(std::ops::Range<usize>, usize, usize, usize),
+        Chunk(usize, usize, usize),
+    }
+    let mut jobs: Vec<ResJob> = Vec::new();
+    let mut split_singles: Vec<(usize, usize)> = Vec::new();
+    let mut held_spans: Vec<(usize, usize)> = Vec::new();
+    let res_gen = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
+    {
+        let mut cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.0 != res_gen {
+            cache.1.clear();
+            cache.0 = res_gen;
+        }
+        let mut reservation: Option<(usize, usize, bool)> = None;
+        let mut i = 0;
+        while i < pieces.len() {
+            let (first, end) = pieces[i];
+            if reservation.is_none_or(|(_, limit, _)| first >= limit) {
+                reservation = cached_reservation_of(&mut cache.1, first);
+            }
+            // Unknown reservation: ask the piece alone, as `writes` would.
+            let (res_base, limit, watched) = reservation.unwrap_or((usize::MAX, end, true));
+            let mut last = end;
+            let mut k = i + 1;
+            while k < pieces.len() {
+                let next = pieces[k];
+                if last > limit || next.1 > limit || !joins_in(first, last, next, max_span) {
+                    break;
+                }
+                last = last.max(next.1);
+                k += 1;
+            }
+            if watched {
+                match held_spans.last_mut() {
+                    Some((_, e)) if first <= *e => *e = (*e).max(last),
+                    _ => held_spans.push((first, last)),
+                }
+                if k - i == 1 && do_spread && last - first > max_span {
+                    let sidx = split_singles.len();
+                    split_singles.push((first, last));
+                    let mut at = first;
+                    while at < last {
+                        let next = (at + max_span).min(last);
+                        jobs.push(ResJob::Chunk(sidx, at, next));
+                        at = next;
+                    }
+                } else {
+                    jobs.push(ResJob::Group(i..k, first, last, res_base));
+                }
+            }
+            i = k;
+        }
+    }
+    let _held = AskingMany::hold(held_spans);
+    enum ResOut {
+        /// `(asked_spans, written_pages, non_watched_res_base)`
+        Group(Vec<(usize, usize)>, Vec<(usize, u16)>, Option<usize>),
+        Chunk(usize, Option<Vec<(usize, u16)>>),
+    }
+    let answers = spread_each(jobs.len(), |r| match &jobs[r] {
+        ResJob::Group(range, first, last, res_base) => {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let found = kernel_written(*first, *last);
+            #[cfg(feature = "diagnostics")]
+            alone(*first * PAGE, *last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
+            if let Some(pages) = found {
+                let mut asked = Vec::new();
+                let mut held: Option<(usize, usize)> = None;
+                for &(a, b) in &pieces[range.clone()] {
+                    match &mut held {
+                        Some((_, e)) if a <= *e => *e = (*e).max(b),
+                        _ => {
+                            if let Some(h) = held {
+                                asked.push(h);
+                            }
+                            held = Some((a, b));
+                        }
+                    }
+                }
+                if let Some(h) = held {
+                    asked.push(h);
+                }
+                ResOut::Group(asked, pages, None)
+            } else if range.len() == 1 {
+                // Single piece in a private reservation refused by GetWriteWatch:
+                // mark only this reservation non-watched so we stop asking it.
+                let mark = (*res_base != usize::MAX).then_some(*res_base);
+                ResOut::Group(Vec::new(), Vec::new(), mark)
+            } else {
+                // Multi-piece group failed (e.g. uncommitted gap hole): fall back
+                // per piece without wiping RES_CACHE.
+                let mut asked = Vec::new();
+                let mut pages = Vec::new();
+                let mut any_ok = false;
+                for &(a, b) in &pieces[range.clone()] {
+                    if let Some(p) = kernel_written(a, b) {
+                        any_ok = true;
+                        asked.push((a, b));
+                        pages.extend(p);
+                    }
+                }
+                let mark = (!any_ok && *res_base != usize::MAX).then_some(*res_base);
+                ResOut::Group(asked, pages, mark)
+            }
+        }
+        &ResJob::Chunk(sidx, first, last) => {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let found = kernel_written(first, last);
+            #[cfg(feature = "diagnostics")]
+            alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
+            ResOut::Chunk(sidx, found)
+        }
+    });
+    let mut ahead = Vec::new();
+    let mut written = Vec::new();
+    let mut split_ok = vec![true; split_singles.len()];
+    let mut split_pages: Vec<Vec<(usize, u16)>> = vec![Vec::new(); split_singles.len()];
+    let mut non_watched: Vec<usize> = Vec::new();
+    for ans in answers {
+        match ans {
+            ResOut::Group(a, w, mark) => {
+                ahead.extend(a);
+                written.extend(w);
+                if let Some(base) = mark {
+                    non_watched.push(base);
+                }
+            }
+            ResOut::Chunk(sidx, Some(pages)) => {
+                if split_ok[sidx] {
+                    split_pages[sidx].extend(pages);
+                }
+            }
+            ResOut::Chunk(sidx, None) => {
+                split_ok[sidx] = false;
+            }
+        }
+    }
+    if !non_watched.is_empty() {
+        let mut cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.0 == res_gen {
+            for base in non_watched {
+                if let Some(entry) = cache.1.get_mut(&base) {
+                    entry.1 = false;
+                }
+            }
+        }
+    }
+    for (sidx, &(first, last)) in split_singles.iter().enumerate() {
+        if split_ok[sidx] {
+            ahead.push((first, last));
+            written.extend(std::mem::take(&mut split_pages[sidx]));
+        }
+    }
+    note_hot(&written);
+    let kept = !ranges.is_empty();
+    if port_journal() {
+        let now = note_shared(&written);
+        let mut j = journal_mut();
+        j.ahead_asked = now;
+        j.kept = kept;
+        ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
+        j.ahead.set(ahead);
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.notes.note(page, parts, now);
+    }
+    j.kept = kept;
+    ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
+    j.ahead.set(ahead);
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -1530,7 +1954,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // (View memory read-only by our hand: the kernel would refuse. With
     // renderer port #6 also view memory known as such, [`VIEWS`].)
     let protected = guarded && light() && PROTECTED.any(first, last);
-    let viewed = guarded && !protected && known_views(first, last);
+    let viewed = guarded
+        && !protected
+        && (known_views(first, last)
+            || ask_reservation() && skip_view(start / BLOCK, end.div_ceil(BLOCK)));
     if viewed {
         port6_count(P6_NOT_ASKED, 1);
     }
@@ -1621,8 +2048,17 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    let min_taken = if ranged != 0 {
+        ranged
+    } else {
+        taken.iter().copied().min().unwrap_or(0)
+    };
+    if min_taken == 0 {
+        return false;
+    }
+    j.notes.each_since(first, last, min_taken, |page, write| {
+        write <= taken[page - first].max(ranged)
+    })
 }
 
 /// Outcome of fused [`writes_if_needed`] check (replaces separate `nothing_new` + `writes`).
@@ -1633,7 +2069,8 @@ pub(crate) enum WritesCheck {
 }
 
 /// Fused `nothing_new` + `writes` fast-path under ONE `journal()` read-lock and
-/// ONE `Notes::each` BTreeMap traversal (allocates zero `Vec` when unchanged).
+/// ONE `Notes::each_since` traversal (skips clean 64 MiB shards and 1 MiB blocks
+/// in O(1), allocating zero `Vec` when unchanged).
 pub(crate) fn writes_if_needed(
     start: usize,
     end: usize,
@@ -1655,15 +2092,20 @@ pub(crate) fn writes_if_needed(
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return WritesCheck::AskKernel;
     };
-    let all_copied = ranged != 0 || taken.iter().all(|&at| at != 0);
-    let mut dirty = !all_copied;
+    let min_taken = if ranged != 0 {
+        ranged
+    } else {
+        taken.iter().copied().min().unwrap_or(0)
+    };
+    let mut dirty = min_taken == 0;
     let mut out = Vec::new();
-    j.notes.each(first, last, |page, write| {
-        if !dirty && write > taken[page - first].max(ranged) {
+    j.notes.each_since(first, last, min_taken, |page, write| {
+        let page_dirty = write > taken[page - first].max(ranged);
+        if page_dirty {
             dirty = true;
-        }
-        if dirty && ahead {
-            out.push((page, write));
+            if ahead {
+                out.push((page, write));
+            }
         }
         !dirty || ahead
     });
@@ -3040,11 +3482,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     let rest = rest();
-    if port_guard() {
-        // (Renderer port #6: known for a view from now on.)
+    if port_guard() || ask_reservation() {
+        // (Renderer port #6, or asking by reservation: known for a view from now on.)
         if !VIEWS.all(first, last) {
             (first..last).for_each(|block| VIEWS.set(block));
         }
+    }
+    if port_guard() {
         return Some(guard_shared(first, last, &came, rest));
     }
     let mut g = guards_timed();
@@ -3962,6 +4406,7 @@ pub fn title_memory_reading_now_range(at: usize, len: usize) -> Option<Reading> 
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    RES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3972,6 +4417,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    RES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -3997,6 +4443,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    RES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

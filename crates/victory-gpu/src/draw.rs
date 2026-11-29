@@ -1084,9 +1084,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             return None;
         }
         let view = host.mirror(index, heap.handle(index)?, true)?;
-        // The copy the slot shows (`buffer_copy`), not the one the
-        // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        // The copy the slot shows (`buffer_copy_quiet`), without falsely
+        // bumping `Shadow::used` during background heap sweeps.
+        let (shadow, address, len) = crate::descriptor::host::buffer_copy_quiet(&view)?;
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -1815,15 +1815,23 @@ impl State {
         let mut staged: Few<(u64, u32), 8> = Few::default();
         let mut stage_tables_inline: [Option<Few<(u8, u32), 16>>; 6] = [const { None }; 6];
         let mut stage_tables_overflow: Vec<Few<(u8, u32), 16>> = Vec::new();
+        let mut stage_translated: [Option<&crate::pipeline::Translated>; 6] = [None; 6];
+        // One DescriptorCopyBatch across all stages and tables of this draw so
+        // every fresh descriptor copy flushes in a single CopyDescriptors call.
+        let mut copy_batch = crate::descriptor::host::DescriptorCopyBatch::new();
         for (idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
+            if let Some(slot) = stage_translated.get_mut(idx) {
+                *slot = Some(t);
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute, spans, &mut staged);
+            let made = self.tables(list, &t.tables, compute, spans, &mut staged, &mut copy_batch);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
+                copy_batch.flush();
                 once!("a draw whose descriptor table found no free slots is dropped");
                 #[cfg(feature = "diagnostics")]
                 crate::pipeline::note_why(format!("no free dynamic slots for a table of {}", p.name));
@@ -1839,6 +1847,7 @@ impl State {
                 stage_tables_overflow.push(made);
             }
         }
+        copy_batch.flush();
         if list.take_plane_clobbered() {
             self.restore_after_plane_pass(list);
         }
@@ -1914,7 +1923,10 @@ impl State {
             } else {
                 &stage_tables_overflow[idx - stage_tables_inline.len()]
             };
-            let t = stage.translated();
+            let t = stage_translated
+                .get(idx)
+                .and_then(|t| *t)
+                .unwrap_or_else(|| stage.translated());
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
@@ -1975,6 +1987,11 @@ impl State {
                     }
                 }
             }
+            let has_view_bias = !stage.root_srvs.is_empty()
+                && t.host
+                    .user_data
+                    .iter()
+                    .any(|u| u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS));
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -2021,6 +2038,7 @@ impl State {
                     };
                     // The shader adds the bytes a raw view begins early by.
                     let biased = srv
+                        && has_view_bias
                         && t.host.user_data.iter().any(|u| {
                             u.slot == slot
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
@@ -2231,47 +2249,47 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
-        let (index, shadow) = match self.root_srv_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
-                    return false;
-                };
-                self.dynamic.push((key.0, host.id(), index, 1));
-                self.root_srv_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                match &shadow {
-                    Some((a, s)) => {
-                        let offset = s.offset(*a);
-                        if biased {
-                            // From the 16 bytes below; the shader adds the
-                            // rest (`victory_shader::emit::USER_VIEW_BIAS`).
-                            let bias = offset & 15;
-                            host.raw_at_for(list, index, &s.buffer, offset - bias, s.left(*a) + bias);
-                        } else if offset.is_multiple_of(16) {
-                            host.raw_at_for(list, index, &s.buffer, offset, s.left(*a));
-                        } else {
-                            // Raw views start on 16 bytes; one from the
-                            // aligned start would shift every read.
-                            once!(
-                                address = format_args!("{a:#x}"),
-                                "a root SRV not on 16 bytes reads zeros"
-                            );
-                            host.null_raw_at_for(list, index);
-                        }
-                    }
-                    None => host.null_raw_at_for(list, index),
-                }
-                (index, shadow)
+        let index = if let Some((index, shadow)) = self.root_srv_slots.get(&key) {
+            if let (Some(a), Some(s)) = (address, shadow.as_ref()) {
+                s.refresh(list, a, s.left(a));
             }
+            *index
+        } else {
+            let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+            let Some(index) = host.dynamic(1) else {
+                return false;
+            };
+            self.dynamic.push((key.0, host.id(), index, 1));
+            self.root_srv_slots
+                .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
+            match &shadow {
+                Some((a, s)) => {
+                    let offset = s.offset(*a);
+                    if biased {
+                        // From the 16 bytes below; the shader adds the
+                        // rest (`victory_shader::emit::USER_VIEW_BIAS`).
+                        let bias = offset & 15;
+                        host.raw_at_for(list, index, &s.buffer, offset - bias, s.left(*a) + bias);
+                    } else if offset.is_multiple_of(16) {
+                        host.raw_at_for(list, index, &s.buffer, offset, s.left(*a));
+                    } else {
+                        // Raw views start on 16 bytes; one from the
+                        // aligned start would shift every read.
+                        once!(
+                            address = format_args!("{a:#x}"),
+                            "a root SRV not on 16 bytes reads zeros"
+                        );
+                        host.null_raw_at_for(list, index);
+                    }
+                    // As for root descriptors (`root_view`): all that is left of the
+                    // buffer is brought up to date. The first 1 MiB only left what lay
+                    // past it stale (most mesh vertex streams reach further).
+                    s.refresh(list, *a, s.left(*a));
+                }
+                None => host.null_raw_at_for(list, index),
+            }
+            index
         };
-        // As for root descriptors (`root_view`): all that is left of the
-        // buffer is brought up to date. The first 1 MiB only left what lay
-        // past it stale (most mesh vertex streams reach further).
-        if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
-        }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
@@ -3253,7 +3271,14 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
-        // The ray-tracing structure builder's stages run all or none.
+        // The ray-tracing structure builder's stages and RT-only skinning run
+        // only when ray tracing is enabled.
+        if crate::pipeline::skips_rt_skin(self.pipeline as This) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why("RT-only CSComputeSkinning skipped while BVH builder is off".to_owned());
+            return;
+        }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -3943,6 +3968,7 @@ impl State {
         compute: bool,
         spans: &[(u8, u32, u32)],
         staged: &mut Few<(u64, u32), 8>,
+        copy_batch: &mut crate::descriptor::host::DescriptorCopyBatch,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
@@ -4047,7 +4073,7 @@ impl State {
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
                     && known.epoch == list.epoch()
-                    && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
+                    && let Some((_, depth)) = known.ready[..known.ready_len as usize].iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
@@ -4107,10 +4133,12 @@ impl State {
                     let epoch = list.epoch();
                     if known.epoch != epoch {
                         known.epoch = epoch;
-                        known.ready.clear();
+                        known.ready_len = 0;
                     }
-                    if known.ready.len() < 16 {
-                        known.ready.push((reader, depth));
+                    let n_ready = known.ready_len as usize;
+                    if n_ready < known.ready.len() {
+                        known.ready[n_ready] = (reader, depth);
+                        known.ready_len = (n_ready + 1) as u8;
                     }
                 }
                 made.push((slot, first * 32));
@@ -4122,7 +4150,15 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(
+                key,
+                FreshTable {
+                    first,
+                    epoch: 0,
+                    ready_len: 0,
+                    ready: [((0, 0, false, 0), false); 8],
+                },
+            );
             if !spans.is_empty() {
                 staged.push((table, n));
             }
@@ -4145,19 +4181,19 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
-            let mut copy_batch = crate::descriptor::host::DescriptorCopyBatch::new();
             let by_desc = &group.by_descriptor;
             let mut desc_cur = 0usize;
             let mut sel_cur = 0usize;
+            let mut list_epoch = list.epoch();
             // Hoist thread-local `LIST_VIEWS` borrow + freshness check ONCE per table
             // instead of per slot `k`, eliminating per-slot TLS/RefCell and `Arc` clones.
             crate::descriptor::host::with_list_views_mut(list_views, |mut views| {
                 let frame = if views.is_some() { crate::frame::current() } else { 0 };
                 if let Some(v) = views.as_deref_mut() {
                     let buffers_gen = crate::shadow::buffers_removed();
-                    if v.is_stale(host.id(), frame, buffers_gen) {
+                    if v.is_stale(frame, buffers_gen) {
                         copy_batch.flush();
-                        v.reset(host.id(), frame, buffers_gen);
+                        v.reset(frame, buffers_gen);
                     }
                 }
                 for k in 0..n {
@@ -4185,13 +4221,13 @@ impl State {
                             v,
                             frame,
                             list,
-                            &mut copy_batch,
+                            copy_batch,
                             recording,
                             words,
                             index,
                             used.map(|u| u.kind),
                             is_selected,
-                            list.epoch(),
+                            list_epoch,
                             tested.0,
                             title_first.map(|t| t + k),
                         ) {
@@ -4208,8 +4244,9 @@ impl State {
                                     readable(list, kind, view);
                                     let depth = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                    list_epoch = list.epoch();
                                     if kind == ResourceType::Srv {
-                                        v.set_ready(words, (list.epoch(), tested.0, depth));
+                                        v.set_ready(words, (list_epoch, tested.0, depth));
                                     }
                                 }
                             }
@@ -4274,7 +4311,7 @@ impl State {
                             }
                         }
                         None => {
-                            host.make_null_for(list, index);
+                            host.make_null_for_batched(list, index, copy_batch);
                             if used.is_some() {
                                 once!(slot, "a table entry without a view");
                             }
@@ -4282,7 +4319,6 @@ impl State {
                     }
                 }
             });
-            copy_batch.flush();
             made.push((slot, first * 32));
         }
         made
@@ -4796,7 +4832,9 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
-        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+        if crate::pipeline::skips_rt_skin(self.pipeline as This)
+            || crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs()
+        {
             return false;
         }
         if crate::pipeline::is_idle_without_rays(self.pipeline as This)
@@ -5280,6 +5318,8 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 }
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
+/// Inline fixed-size `ready` avoids per-entry heap `Vec` alloc/free on `State::bind`
+/// and `fresh_tables.clear()` (`needs_drop::<FreshTable>() == false`).
 struct FreshTable {
     first: u32,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
@@ -5287,7 +5327,8 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    ready_len: u8,
+    ready: [((usize, usize, bool, usize), bool); 8],
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
