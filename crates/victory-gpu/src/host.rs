@@ -169,7 +169,9 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     // With the bands moved to the line the texture queue stops at
     // (`VICTORY_KEEP_FOLLOWS_LINE`, on unless `=0`; no change at the default 90).
     if crate::toggled!("VICTORY_KEEP_FOLLOWS_LINE") {
-        vram_keep_for(budget, used, crate::resource::room_percent())
+        // Never above 90: a launcher's higher line (95) must not make the
+        // sweep start later than the old bands did; a lower one starts it sooner.
+        vram_keep_for(budget, used, crate::resource::room_percent().min(90))
     } else {
         vram_keep_legacy(budget, used)
     }

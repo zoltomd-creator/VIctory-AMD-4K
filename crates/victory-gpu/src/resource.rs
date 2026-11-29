@@ -2458,9 +2458,13 @@ pub(crate) fn let_go_targets() {
                     n.host.used.load(Relaxed) > used
                 }
             });
+        // All of the placed target's range, as `let_go_idle` asks: a part
+        // still mapped past an unmapped first page would lose its contents.
         let unmapped = !newest_used_after
             && r.host.placed.load(Relaxed)
-            && !crate::texture::committed(r.data().cast_const(), 1);
+            && footprint(&r.desc).is_some_and(|f| {
+                f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
+            });
         if !is_superseded && !unmapped {
             continue;
         }
