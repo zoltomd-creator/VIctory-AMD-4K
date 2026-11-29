@@ -166,6 +166,17 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    // With the bands moved to the line the texture queue stops at
+    // (`VICTORY_KEEP_FOLLOWS_LINE`, on unless `=0`; no change at the default 90).
+    if crate::toggled!("VICTORY_KEEP_FOLLOWS_LINE") {
+        vram_keep_for(budget, used, crate::resource::room_percent())
+    } else {
+        vram_keep_legacy(budget, used)
+    }
+}
+
+/// [`vram_keep`] with its bands fixed to a line of 90 %.
+fn vram_keep_legacy(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 30_000;
     const SHORT_MS: u64 = 15_000;
@@ -185,6 +196,36 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         (CRIT_MS, used - share(86))
     } else {
         (PANIC_MS, used - share(84))
+    }
+}
+
+/// [`vram_keep`] with its bands relative to `line_pct`, the share of the
+/// budget up to which the texture queue makes copies
+/// ([`crate::resource::room_percent`]), so that sweeping and admission aim at
+/// the same line: below line - 4 % keep; to line + 2 % 30 s, down to line - 6 %;
+/// to line + 5 % 15 s, down to line - 4 %; to 99 % 5 s, down to line - 4 %;
+/// from 99 % 2 s, down to line - 6 %. At 90 these are the bands of old.
+pub(crate) fn vram_keep_for(budget: u64, used: u64, line_pct: u64) -> (u64, u64) {
+    const KEPT_MS: u64 = 600_000;
+    const IDLE_MS: u64 = 30_000;
+    const SHORT_MS: u64 = 15_000;
+    const CRIT_MS: u64 = 5_000;
+    const PANIC_MS: u64 = 2_000;
+    if budget == 0 {
+        return (IDLE_MS, u64::MAX);
+    }
+    let share = |percent: u64| budget / 100 * percent;
+    let line = line_pct;
+    if used < share(line.saturating_sub(4)) {
+        (KEPT_MS, u64::MAX)
+    } else if used < share((line + 2).min(99)) {
+        (IDLE_MS, used.saturating_sub(share(line.saturating_sub(6))))
+    } else if used < share((line + 5).min(99)) {
+        (SHORT_MS, used.saturating_sub(share(line.saturating_sub(4))))
+    } else if used < share(99) {
+        (CRIT_MS, used.saturating_sub(share(line.saturating_sub(4))))
+    } else {
+        (PANIC_MS, used.saturating_sub(share(line.saturating_sub(6))))
     }
 }
 
@@ -13639,6 +13680,27 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(vram_keep(100 * gib, 96 * gib), (5_000, 10 * gib));
         assert_eq!(vram_keep(100 * gib, 120 * gib), (2_000, 36 * gib));
         assert_eq!(vram_keep(0, 7).0, 30_000);
+    }
+
+    #[test]
+    fn keep_bands_follow_the_line_and_equal_the_old_at_90() {
+        use super::{vram_keep_for, vram_keep_legacy};
+        let gib: u64 = 1 << 30;
+        for budget in [100 * gib, 11_013 << 20] {
+            let mut used = 0;
+            while used < budget + budget / 4 {
+                assert_eq!(vram_keep_for(budget, used, 90), vram_keep_legacy(budget, used), "{used}");
+                used += budget / 997;
+            }
+        }
+        assert_eq!(vram_keep_for(0, 7, 90), vram_keep_legacy(0, 7));
+        // At 88 every band edge sits 2 % lower, at 93 3 % higher.
+        assert_eq!(vram_keep_for(100 * gib, 83 * gib, 88).0, 600_000);
+        assert_eq!(vram_keep_for(100 * gib, 84 * gib, 88), (30_000, 2 * gib));
+        assert_eq!(vram_keep_for(100 * gib, 91 * gib, 93), (30_000, 4 * gib));
+        assert_eq!(vram_keep_for(100 * gib, 88 * gib, 93).0, 600_000);
+        assert_eq!(vram_keep_for(100 * gib, 96 * gib, 93), (15_000, 7 * gib));
+        assert_eq!(vram_keep_for(100 * gib, 98 * gib, 93), (5_000, 9 * gib));
     }
 
     #[test]

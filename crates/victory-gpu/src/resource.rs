@@ -1951,7 +1951,7 @@ pub(crate) fn room_lately() -> bool {
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
-fn room_percent() -> u64 {
+pub(crate) fn room_percent() -> u64 {
     if let Some(p) = crate::livecfg::get_u64(crate::livecfg::Key::TextureRoomPct) {
         return p.clamp(50, 97);
     }
