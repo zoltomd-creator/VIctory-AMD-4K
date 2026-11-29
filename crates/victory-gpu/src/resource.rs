@@ -2509,6 +2509,87 @@ pub(crate) fn let_go_targets() {
     }
 }
 
+/// For `VICTORY_EVICT_CENSUS=1` (diagnostics only; the sweep calls it every
+/// 10 s): what the sweep could take, in MB, of host copies idle for 30 s and
+/// 60 frames. Of the copies of textures the title fills: those no list and
+/// no slot holds, and those only a slot holds. Of the copies the host
+/// renders to or writes: those whose title memory has a newer target used
+/// since, those whose title memory is not mapped, and the others, each with
+/// the part a slot or list holds.
+#[cfg(windows)]
+pub(crate) fn evict_census() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_EVICT_CENSUS")) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 10_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    // Copied before the textures' lock is taken, so that the two are never held together.
+    let newest = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // [filled unheld, filled slot-held, then per kind of target: unheld, held], bytes.
+    let mut c = [0u64; 2 + 6];
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used == 0 || !crate::host::long_ago(used, 30_000, 60) {
+            continue;
+        }
+        let Ok(made) = r.host.made.try_lock() else {
+            continue;
+        };
+        let Some((host, twin)) = made.as_ref() else {
+            continue;
+        };
+        let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+        let held = std::sync::Arc::strong_count(host) != 1
+            || twin.as_ref().is_some_and(|t| std::sync::Arc::strong_count(t) != 1);
+        let by_slot = crate::host::references(&host.texture) != 1;
+        if host.filled {
+            if !crate::texture::host_wrote(at) {
+                c[usize::from(held || by_slot)] += bytes;
+            }
+            continue;
+        }
+        let address = r.data() as u64;
+        let newer = superseded(&newest, at, address)
+            && newest.get(&address).is_some_and(|n| {
+                all.contains(n) && {
+                    // SAFETY: as above, it is in the table.
+                    let n = unsafe { &*(*n as *const Resource) };
+                    n.host.used.load(Relaxed) > used
+                }
+            });
+        let kind = if newer {
+            0
+        } else if r.host.placed.load(Relaxed) && !crate::texture::committed(r.data().cast_const(), 1) {
+            1
+        } else {
+            2
+        };
+        c[2 + 2 * kind + usize::from(held || by_slot)] += bytes;
+    }
+    drop(all);
+    let mb = |i: usize| c[i] >> 20;
+    tracing::info!(
+        "evict census (idle 30 s, MB): filled copies: {} held by no list and no slot, {} held by slots; host-written copies [unheld/held]: superseded and the newer one used since {}/{}, unmapped {}/{}, others {}/{}",
+        mb(0),
+        mb(1),
+        mb(2),
+        mb(3),
+        mb(4),
+        mb(5),
+        mb(6),
+        mb(7)
+    );
+}
+
 /// Whether the host copy of a target the title renders to may go: the title
 /// has no use for its contents (a newer target at its memory was used after
 /// it, or the title unmapped the memory), nothing used it for long, and
