@@ -12209,6 +12209,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        own.Budget = capped_budget(own.Budget);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -12249,6 +12250,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        own.Budget = capped_budget(own.Budget);
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
@@ -13463,6 +13465,21 @@ mod refresh_tests {
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
     }
+}
+
+/// The card's own budget as the policy sees it: `VICTORY_VRAM_BUDGET_CAP_MB=N`
+/// (N > 0, for testing) lowers it to at most N MiB; unset, it is as the system
+/// says.
+fn capped_budget(real: u64) -> u64 {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_VRAM_BUDGET_CAP_MB").ok()?.trim().parse::<u64>().ok()?;
+        (mb > 0).then(|| {
+            tracing::info!(cap_mb = mb, "VICTORY_VRAM_BUDGET_CAP_MB: the card's budget is reported as at most this (testing)");
+            mb << 20
+        })
+    });
+    cap.map_or(real, |cap| real.min(cap))
 }
 
 #[cfg(test)]
