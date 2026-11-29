@@ -2624,6 +2624,113 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// Whether the scratch buffers of the batched clamps
+/// ([`HostList::batch_place`]) are shared by the lists
+/// (`VICTORY_BATCH_SCRATCH_POOL=0`: a list keeps every one it ever took for
+/// as long as it lives, as before).
+///
+/// Such a buffer is 64 KiB of the card's own memory and holds the clamped
+/// records of eight batches. A list took one more whenever a recording had
+/// more batches than its buffers held, and kept them all from recording to
+/// recording; host lists are reset and handed to the next recording that
+/// asks, so in time every list held as many as the heaviest recording it
+/// ever served, and nothing counted them (upstream measured 50,000 buffers,
+/// 3.0 GB, growing until the card was full).
+///
+/// With the switch a list gives its buffers to a table when it is reset
+/// ([`give_batches`]) and a recording takes one from there before one is
+/// made, as lists share their scratch chunks ([`scratch_pool`]).
+///
+/// Why a buffer in the table is nobody's, and in the state the next
+/// recording expects: a list is reset only after its last submission has
+/// finished, and every recording leaves the buffers it used in the common
+/// state when it closes (`close_indirect_and_budget`); one that was never
+/// closed or never sent ran no state change at all.
+fn batch_pool() -> bool {
+    crate::toggled!("VICTORY_BATCH_SCRATCH_POOL")
+}
+
+/// The bytes of a scratch buffer of the batched clamps.
+const BATCH_SCRATCH: u64 = (BATCHES * crate::indirect::batch::JOBS * crate::indirect::batch::SLOT) as u64;
+
+/// The most such buffers kept while no list holds them: 64 MiB of the card's
+/// memory. What a reset gives back past that is let go.
+const SPARE_BATCHES_MOST: usize = 1024;
+
+/// A scratch buffer of the batched clamps no list holds.
+struct SpareBatch(ID3D12Resource);
+
+// SAFETY: a D3D12 resource (free-threaded) that nothing else names.
+unsafe impl Send for SpareBatch {}
+
+/// Those buffers ([`batch_pool`]).
+static SPARE_BATCHES: Mutex<Vec<SpareBatch>> = Mutex::new(Vec::new());
+
+/// Since the last frame-rate line: scratch buffers of the batched clamps
+/// made, taken from the table, kept there at a list's reset, and let go there
+/// (the table full).
+static BATCH_SCRATCHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// How many of `given` scratch buffers a table takes that holds `kept` of at
+/// most `most`; the rest is let go.
+fn batches_kept(kept: usize, given: usize, most: usize) -> usize {
+    given.min(most.saturating_sub(kept))
+}
+
+/// A list is done with the scratch buffers of its batched clamps (it was
+/// reset after its submissions ran): kept for the next recordings
+/// ([`batch_pool`]).
+fn give_batches(mut buffers: Vec<ID3D12Resource>) {
+    if buffers.is_empty() {
+        return;
+    }
+    {
+        let mut spare = SPARE_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = batches_kept(spare.len(), buffers.len(), SPARE_BATCHES_MOST);
+        BATCH_SCRATCHES[2].fetch_add(kept as u64, Ordering::Relaxed);
+        BATCH_SCRATCHES[3].fetch_add((buffers.len() - kept) as u64, Ordering::Relaxed);
+        spare.extend(buffers.drain(..kept).map(SpareBatch));
+    }
+    // The rest is released outside the lock.
+    drop(buffers);
+}
+
+/// A scratch buffer for eight batches of clamped records, in the common
+/// state: one kept ([`SPARE_BATCHES`]) or a new one.
+fn take_batch_scratch() -> Option<ID3D12Resource> {
+    if batch_pool()
+        && let Some(SpareBatch(buffer)) = SPARE_BATCHES.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    {
+        BATCH_SCRATCHES[1].fetch_add(1, Ordering::Relaxed);
+        return Some(buffer);
+    }
+    BATCH_SCRATCHES[0].fetch_add(1, Ordering::Relaxed);
+    let made = host()?.uav_buffer_deferred(BATCH_SCRATCH)?;
+    name(&made, || format!("indirect batches {BATCH_SCRATCH:#x}"));
+    Some(made)
+}
+
+/// For the frame-rate line: what [`batch_pool`] did per frame, if a batch
+/// took a buffer or a list gave some back.
+fn batch_scratch_line(frames: f64) {
+    let b: Vec<u64> = BATCH_SCRATCHES.iter().map(|b| b.swap(0, Ordering::Relaxed)).collect();
+    if b.iter().all(|&n| n == 0) {
+        return;
+    }
+    let kept = SPARE_BATCHES.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "scratch buffers of batched clamps per frame: {:.1} made, {:.1} taken from those kept; at their lists' resets {:.1} kept and \
+         {:.1} let go; {kept} kept now, {:.1} MB of the card's memory (VICTORY_BATCH_SCRATCH_POOL=0: a list keeps all it ever took, \
+         as before; now {})",
+        b[0] as f64 / frames,
+        b[1] as f64 / frames,
+        b[2] as f64 / frames,
+        b[3] as f64 / frames,
+        (kept as u64 * BATCH_SCRATCH) as f64 / (1 << 20) as f64,
+        if batch_pool() { "on" } else { "off" }
+    );
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -4609,6 +4716,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    batch_scratch_line(frames);
     crate::port::log(frames);
     crate::draw::in_place_indirect_line(frames);
     crate::port_cbv::log(frames);
@@ -4740,6 +4848,21 @@ pub(crate) mod upcheck {
 mod stamps;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
+
+#[cfg(test)]
+mod batch_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn the_table_of_batch_scratch_buffers_takes_what_it_has_room_for() {
+        assert_eq!(batches_kept(0, 5, 1024), 5);
+        assert_eq!(batches_kept(1020, 10, 1024), 4);
+        assert_eq!(batches_kept(1024, 3, 1024), 0);
+        // (Never more than it may hold, if it ever held more.)
+        assert_eq!(batches_kept(2000, 3, 1024), 0);
+        assert_eq!(batches_kept(7, 0, 1024), 0);
+    }
+}
 
 #[cfg(test)]
 mod late_tests {
@@ -8064,6 +8187,16 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        // The scratch buffers of its batched clamps, likewise: the next
+        // recording to ask takes them ([`batch_pool`]).
+        if batch_pool() {
+            let given = {
+                let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+                args.1 = 0;
+                std::mem::take(&mut args.0)
+            };
+            give_batches(given);
+        }
         self.give_prelude();
         let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
         let (allocator, made) = &mut *allocator;
@@ -9183,7 +9316,8 @@ impl HostList {
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer
-    /// the list keeps from recording to recording, the batch's place in it
+    /// the list keeps until it is reset ([`batch_pool`]; without it, from
+    /// recording to recording), the batch's place in it
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
@@ -9191,10 +9325,7 @@ impl HostList {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer_deferred(size)?;
-            name(&made, || format!("indirect batches {size:#x}"));
-            args.0.push(made);
+            args.0.push(take_batch_scratch()?);
         }
         args.1 += 1;
         // (Its first batch finds it as the recording before left it:
