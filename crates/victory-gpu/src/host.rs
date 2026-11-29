@@ -1716,13 +1716,6 @@ fn prelude_retry_delay_ms(attempt: u32) -> Option<u64> {
     (1..8).contains(&attempt).then(|| 5u64 << (attempt - 1))
 }
 
-/// How long to wait before attempt `attempt + 1` of making a prelude, after
-/// attempt `attempt` (counted from 1) ran out of memory; `None` once the 8
-/// attempts are used up. About 635 ms in all.
-fn prelude_retry_delay_ms(attempt: u32) -> Option<u64> {
-    (1..8).contains(&attempt).then(|| 5u64 << (attempt - 1))
-}
-
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 

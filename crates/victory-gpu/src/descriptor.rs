@@ -1776,50 +1776,6 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
-/// The words of a placed view no host code reads, zeroed: the resource
-/// description's filler (words 1 and 13, see `same_placed_texture`), the
-/// view description's padding (word 3 of a shader view, before its 8-byte
-/// aligned union), the union's words past what its dimension uses, and the
-/// console's trailing words 12-15. The title leaves stack garbage in them,
-/// so the same view came as ever new shapes ([`Views::shape`]): past the
-/// 1,048,576 shapes every view became a table entry that is never let go
-/// (a play session: 8,213 kept at its start, 6,396,576 and 2.6 GB fifty
-/// minutes later, none free). Ported from RAZDA4A-XEN 5e19c4a; the union
-/// lengths follow `D3D12_SHADER_RESOURCE_VIEW_DESC` and
-/// `D3D12_UNORDERED_ACCESS_VIEW_DESC`. Words 10 and 11 (the placed
-/// address) are kept.
-fn canonical_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
-    resource[1] = 0;
-    resource[13] = 0;
-    if unordered {
-        // Format 0, dimension 1, the union from word 2.
-        let end = match desc[1] {
-            1 => 9,     // buffer: first element (2), count, stride, counter offset (2), flags
-            2 => 3,     // 1D: mip slice
-            3 | 8 => 5, // 1D array: mip, first slice, size; 3D: mip, first W slice, W size
-            4 => 4,     // 2D: mip slice, plane slice
-            5 => 6,     // 2D array: mip, first slice, size, plane slice
-            _ => 10,
-        };
-        desc[end..10].fill(0);
-    } else {
-        // Format 0, dimension 1, mapping 2, padding 3, the union from word 4.
-        desc[3] = 0;
-        let end = match desc[1] {
-            1 | 3 | 10 => 9, // buffer; 1D array; cube array
-            2 | 8 | 9 => 7,  // 1D; 3D; cube
-            4 => 8,          // 2D: most detailed mip, levels, plane slice, min LOD clamp
-            5 => 10,         // 2D array: all six words
-            6 => 4,          // 2D multisampled: nothing
-            7 | 11 => 6,     // 2D multisampled array; ray tracing structure
-            _ => 10,
-        };
-        desc[end..10].fill(0);
-    }
-    desc[12..16].fill(0);
-    (resource, desc)
-}
-
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.

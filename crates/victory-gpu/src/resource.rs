@@ -2296,7 +2296,16 @@ pub(crate) fn let_go_idle() {
     } else {
         MAX_SWEEP_US
     };
-    let began = std::time::Instant::now();
+    let mut began = std::time::Instant::now();
+    let setup_began = began;
+    // With the limit counted from the end of the oldest-first list, not
+    // before it, and not stopping at the first copy let go
+    // (`VICTORY_SWEEP_FULL_PASS`, on unless `=0`): with ~350,000 textures at
+    // the protagonists' house the list alone outlasted the 4-64 ms limit
+    // while the PC paged, so each look let go one copy, once a second, while
+    // the card stayed 1 GB past its budget with 3 GB of idle copies held by
+    // nothing (house-approach-1647, 2026-11-29).
+    let full_pass = crate::toggled!("VICTORY_SWEEP_FULL_PASS");
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2314,6 +2323,12 @@ pub(crate) fn let_go_idle() {
         }
         by_age.sort_unstable();
     }
+    let setup_us = setup_began.elapsed().as_micros() as u64;
+    if full_pass {
+        began = std::time::Instant::now();
+    }
+    // 0 the list ran out, 1 enough bytes, 2 the time limit.
+    let mut stop = 0u8;
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
@@ -2331,13 +2346,16 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     // (The pressure rule asks the pages of what it looks at: the time limit
     // is looked at more often then, as the table's lock is held meanwhile.)
-    let check = if host_idle.is_some() { 15 } else { 255 };
+    // (Oldest-first, nearly every one looked at goes: the time more often.)
+    let check = if host_idle.is_some() || (full_pass && most != u64::MAX) { 15 } else { 255 };
     let mut looked = 0;
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
+            stop = 1;
             break;
         }
         if (looked & check) == 0 && looked > 0 && began.elapsed().as_micros() as u64 >= max_sweep_us {
+            stop = 2;
             break;
         }
         looked += 1;
@@ -2400,12 +2418,31 @@ pub(crate) fn let_go_idle() {
                 HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
             }
             crate::host::retire(host);
-            if began.elapsed().as_micros() as u64 >= max_sweep_us {
+            if !full_pass && began.elapsed().as_micros() as u64 >= max_sweep_us {
+                stop = 2;
                 break;
             }
         }
     }
-    let elapsed_us = began.elapsed().as_micros() as u64;
+    drop(all);
+    if most != u64::MAX {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let last = LAST.load(Relaxed);
+        if now >= last + 10_000 && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+            tracing::info!(
+                "sweep look: card at {used_pct}% (idle {idle_ms} ms, to free {} MB), {} candidates, list {} us, frees {} us of {} us, {went} let go ({} MB), stopped: {}",
+                most >> 20,
+                by_age.len(),
+                setup_us,
+                began.elapsed().as_micros(),
+                max_sweep_us,
+                bytes >> 20,
+                ["list ran out", "enough", "time"][usize::from(stop)]
+            );
+        }
+    }
+    let elapsed_us = setup_began.elapsed().as_micros() as u64;
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(elapsed_us, Relaxed);
     SWEPT_US[2].fetch_max(elapsed_us, Relaxed);
