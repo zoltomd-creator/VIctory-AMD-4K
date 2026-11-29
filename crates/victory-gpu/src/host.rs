@@ -8210,8 +8210,13 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.deferred().clear_keep_cap();
-        self.keep_gen.fetch_add(1, Ordering::Release);
-        self.refresh_gen.fetch_add(1, Ordering::Release);
+        // A number no list had before (not +1): a list made again at the
+        // address of a dropped one could otherwise reach that one's number,
+        // and `keep`'s per-thread cache then took a new object at a reused
+        // address for kept, leaving it unheld (freed upload buffer read by a
+        // submission sent ahead: page fault, run soak-b 2026-11-29).
+        self.keep_gen.store(next_epoch(), Ordering::Release);
+        self.refresh_gen.store(next_epoch(), Ordering::Release);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.written.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.aliases.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8936,7 +8941,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
-        self.refresh_gen.fetch_add(1, Ordering::Release);
+        self.refresh_gen.store(next_epoch(), Ordering::Release);
         self.changed_something();
     }
 
@@ -9478,7 +9483,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
-        self.refresh_gen.fetch_add(1, Ordering::Release);
+        self.refresh_gen.store(next_epoch(), Ordering::Release);
         drop(deferred);
         self.changed_something();
     }
