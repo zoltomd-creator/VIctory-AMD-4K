@@ -709,6 +709,7 @@ fn sweep_now() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::resource::let_go_targets();
 }
 
 /// Periodic lightweight RAM/VRAM status line (every 5 s) for live profiling.

@@ -2411,6 +2411,122 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// Lets go of host copies of textures the host renders to or writes
+/// ([`fills`] false), which [`let_go_idle`] never takes, when the title's
+/// memory no longer needs them (`VICTORY_TARGET_SWEEP=1`, off by default):
+/// - the title made another target at the same memory after this one
+///   ([`superseded`]) and that newest one has been used since this one was
+///   (on the console the old contents there are undefined once the newer
+///   resource at that memory was written; two aliases drawn to in turn stay
+///   recently used and are both kept), or the title unmapped its memory;
+/// - nothing used it for 30 s and 60 frames;
+/// - nothing holds it: no list, no slot, no twin in use, rechecked under the
+///   lock as [`let_go_idle`] does.
+///
+/// The next use makes the copy anew, cleared. Called by the sweep after
+/// [`let_go_idle`].
+#[cfg(windows)]
+pub(crate) fn let_go_targets() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_MS: u64 = 30_000;
+    const IDLE_FRAMES: u64 = 60;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_TARGET_SWEEP")) {
+        return;
+    }
+    // The newest target at each address, copied before the textures' lock is
+    // taken, so that the two are never held together.
+    let newest = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (mut went, mut bytes) = (0u64, 0u64);
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: a texture leaves the table before it is freed, under the
+        // lock held here (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used == 0 || fills(&r.desc) || !crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES) {
+            continue;
+        }
+        let address = r.data() as u64;
+        let is_superseded = superseded(&newest, at, address);
+        // The newest one is in the table, held by it: not freed meanwhile.
+        let newest_used_after = is_superseded
+            && newest.get(&address).is_some_and(|n| {
+                all.contains(n) && {
+                    // SAFETY: as above, it is in the table.
+                    let n = unsafe { &*(*n as *const Resource) };
+                    n.host.used.load(Relaxed) > used
+                }
+            });
+        let unmapped = !newest_used_after
+            && r.host.placed.load(Relaxed)
+            && !crate::texture::committed(r.data().cast_const(), 1);
+        if !is_superseded && !unmapped {
+            continue;
+        }
+        let gone = {
+            let Ok(mut made) = r.host.made.try_lock() else {
+                continue;
+            };
+            let held = made.as_ref().is_none_or(|(host, twin)| {
+                std::sync::Arc::strong_count(host) != 1
+                    || crate::host::references(&host.texture) != 1
+                    || twin.as_ref().is_some_and(|t| {
+                        std::sync::Arc::strong_count(t) != 1
+                            || std::sync::Arc::strong_count(&t.colour) != 1
+                            || crate::host::references(&t.colour.texture) != 1
+                            || t.plane.as_ref().is_some_and(|p| std::sync::Arc::strong_count(p) != 1)
+                    })
+            });
+            let idle_ok = crate::host::long_ago(r.host.used.load(Relaxed), IDLE_MS, IDLE_FRAMES);
+            if target_sweepable(is_superseded, newest_used_after, unmapped, idle_ok, held) {
+                crate::texture::unstage(at as This);
+                r.host.wanted.store(u32::MAX, Relaxed);
+                made.take()
+            } else {
+                None
+            }
+        };
+        if let Some((host, twin)) = gone {
+            went += 1;
+            bytes += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+            crate::host::retire((host, twin));
+        }
+    }
+    drop(all);
+    static SAID: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    SAID[1].fetch_add(went, Relaxed);
+    SAID[2].fetch_add(bytes, Relaxed);
+    let now = crate::host::now_ms();
+    let before = SAID[0].load(Relaxed);
+    if SAID[1].load(Relaxed) > 0
+        && now >= before + 5_000
+        && SAID[0].compare_exchange(before, now, Relaxed, Relaxed).is_ok()
+    {
+        let n = SAID[1].swap(0, Relaxed);
+        let b = SAID[2].swap(0, Relaxed);
+        tracing::info!("target sweep: {n} copies, {} MB let go", b >> 20);
+    }
+}
+
+/// Whether the host copy of a target the title renders to may go: the title
+/// has no use for its contents (a newer target at its memory was used after
+/// it, or the title unmapped the memory), nothing used it for long, and
+/// nothing holds it.
+#[cfg(any(windows, test))]
+fn target_sweepable(superseded: bool, newest_used_after: bool, unmapped: bool, idle_ok: bool, held: bool) -> bool {
+    ((superseded && newest_used_after) || unmapped) && idle_ok && !held
+}
+
+/// Whether the target `at`, whose title memory is at `address`, is no longer
+/// the newest target there: the title made another at the same memory after
+/// it ([`TARGETS_AT`], `newest`, holds the newest at each address). Ported
+/// from the NVIDIA fork's f2a6aac.
+#[cfg(windows)]
+fn superseded(newest: &std::collections::BTreeMap<u64, usize>, at: usize, address: u64) -> bool {
+    newest.get(&address).is_some_and(|&n| n != at)
+}
+
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
 /// longest one's.
 #[cfg(windows)]
@@ -5114,6 +5230,22 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn target_sweep_needs_a_newer_used_alias_or_unmapped_memory() {
+        // (superseded, newest_used_after, unmapped, idle_ok, held)
+        // Ping-pong aliases, both used lately: the newest was used after, but this one is not idle.
+        assert!(!super::target_sweepable(true, true, false, false, false));
+        // The newest at the address was not used after this one: this one may be the live half.
+        assert!(!super::target_sweepable(true, false, false, true, false));
+        assert!(super::target_sweepable(true, true, false, true, false));
+        // Unmapped title memory and idle.
+        assert!(super::target_sweepable(false, false, true, true, false));
+        assert!(!super::target_sweepable(false, false, true, false, false));
+        // Held by a list or slot, or live and mapped.
+        assert!(!super::target_sweepable(true, true, true, true, true));
+        assert!(!super::target_sweepable(false, false, false, true, false));
     }
 
     #[test]
