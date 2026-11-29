@@ -1854,7 +1854,7 @@ mod host {
             let (up, down) = state.wheel.step(notches.signum(), ms, cfg.wheel_ms);
             let held = |vk: u16| {
                 // SAFETY: plain key-state query.
-                unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
+                (unsafe { GetAsyncKeyState(i32::from(vk)) }) < 0
             };
             let inputs = [
                 held(VK_LBUTTON),
