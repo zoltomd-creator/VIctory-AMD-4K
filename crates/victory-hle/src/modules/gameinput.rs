@@ -24,6 +24,8 @@ pub(crate) fn mouse_camera_captured() -> bool {
     MOUSE_CAMERA_CAPTURED.load(Ordering::Relaxed)
 }
 
+mod kbm;
+
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
@@ -304,11 +306,25 @@ Back = B
 /// Key (virtual key) to pad targets, per profile.
 struct Keymap {
     profiles: [Vec<Vec<Target>>; 2],
+    /// The `[mouse]` section: settings, and what each mouse input presses.
+    kbm: kbm::Config,
+    mouse: [Vec<Target>; kbm::INPUTS],
+}
+
+/// Which section of the keymap file the lines belong to.
+#[derive(Clone, Copy)]
+enum Section {
+    Profile(usize),
+    Mouse,
 }
 
 impl Keymap {
     fn empty() -> Self {
-        Keymap { profiles: std::array::from_fn(|_| vec![Vec::new(); 256]) }
+        Keymap {
+            profiles: std::array::from_fn(|_| vec![Vec::new(); 256]),
+            kbm: kbm::Config::default(),
+            mouse: kbm::default_bindings(),
+        }
     }
 
     fn defaults() -> Self {
@@ -328,8 +344,9 @@ impl Keymap {
             }
             if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 section = match name.trim().to_ascii_lowercase().as_str() {
-                    "foot" => Some(FOOT),
-                    "drive" => Some(DRIVE),
+                    "foot" => Some(Section::Profile(FOOT)),
+                    "drive" => Some(Section::Profile(DRIVE)),
+                    "mouse" => Some(Section::Mouse),
                     _ => {
                         bad.push(format!("line {}: unknown section: {line}", n + 1));
                         None
@@ -337,8 +354,33 @@ impl Keymap {
                 };
                 continue;
             }
+            if let Some(Section::Mouse) = section {
+                // `[mouse]`: an input bound to targets (`LMB = RT`), or a
+                // setting (`sens_x = 1.5`).
+                let result = (|| {
+                    let (key, value) = line.split_once('=').ok_or("expected key = value")?;
+                    let Some(input) = kbm::input_by_name(key) else {
+                        return self.kbm.set(key, value);
+                    };
+                    let mut list = Vec::new();
+                    for t in value.split('|') {
+                        if let Some(t) = target_by_name(t).ok_or("unknown target")? {
+                            list.push(t);
+                        }
+                    }
+                    self.mouse[input] = list;
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => loaded += 1,
+                    Err(why) => bad.push(format!("line {}: {why}: {line}", n + 1)),
+                }
+                continue;
+            }
             let parsed = (|| {
-                let profile = section.ok_or("binding outside [foot]/[drive]")?;
+                let Some(Section::Profile(profile)) = section else {
+                    return Err("binding outside [foot]/[drive]");
+                };
                 let (key, targets) = line.split_once('=').ok_or("expected Key = Target")?;
                 let vk = key_by_name(key).ok_or("unknown key")?;
                 if vk == 0x76 || vk == 0x77 {
@@ -369,20 +411,29 @@ impl Keymap {
         let mut axes = [0.0_f32; 4];
         for key in keys {
             for target in &self.profiles[profile][usize::from(key.virtual_key)] {
-                match *target {
-                    Target::Button(bit) => pad.buttons |= bit,
-                    Target::LeftTrigger => pad.left_trigger = 1.0,
-                    Target::RightTrigger => pad.right_trigger = 1.0,
-                    Target::Axis(axis, sign) => axes[axis] += sign,
-                }
+                press(&mut pad, &mut axes, *target);
             }
         }
-        pad.left_x = axes[0].clamp(-1.0, 1.0);
-        pad.left_y = axes[1].clamp(-1.0, 1.0);
-        pad.right_x = axes[2].clamp(-1.0, 1.0);
-        pad.right_y = axes[3].clamp(-1.0, 1.0);
+        set_axes(&mut pad, axes);
         pad
     }
+}
+
+/// Presses one target on a pad being built; axes add up until `set_axes`.
+fn press(pad: &mut PadState, axes: &mut [f32; 4], target: Target) {
+    match target {
+        Target::Button(bit) => pad.buttons |= bit,
+        Target::LeftTrigger => pad.left_trigger = 1.0,
+        Target::RightTrigger => pad.right_trigger = 1.0,
+        Target::Axis(axis, sign) => axes[axis] += sign,
+    }
+}
+
+fn set_axes(pad: &mut PadState, axes: [f32; 4]) {
+    pad.left_x = axes[0].clamp(-1.0, 1.0);
+    pad.left_y = axes[1].clamp(-1.0, 1.0);
+    pad.right_x = axes[2].clamp(-1.0, 1.0);
+    pad.right_y = axes[3].clamp(-1.0, 1.0);
 }
 
 /// The keymap: defaults plus the file `VICTORY_KEYMAP_FILE` (default
@@ -431,7 +482,13 @@ fn fallback(keys: &[KeyState]) -> PadState {
 }
 
 fn fallback_with(keys: &[KeyState], driving: bool) -> PadState {
-    KEYMAP.pad(keys, if driving { DRIVE } else { FOOT })
+    let mut pad = KEYMAP.pad(keys, if driving { DRIVE } else { FOOT });
+    if kbm::enabled() {
+        // Keyboard diagonals as fast as straight lines (a stick is round).
+        (pad.left_x, pad.left_y) = kbm::unit_circle((pad.left_x, pad.left_y));
+        (pad.right_x, pad.right_y) = kbm::unit_circle((pad.right_x, pad.right_y));
+    }
+    pad
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -715,7 +772,9 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, one_pad());
+        // The keyboard and mouse layer merges with a real pad (the larger
+        // stick wins, buttons add), which is what the one pad does.
+        let hub = Hub::new(source, one_pad() || kbm::enabled());
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -1449,7 +1508,7 @@ mod host {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F8, VK_LBUTTON, VK_MBUTTON,
-        VK_RBUTTON,
+        VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1460,7 +1519,8 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos,
+        ClipCursor, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+        SetCursorPos,
     };
 
     use super::*;
@@ -1510,6 +1570,22 @@ mod host {
         camera_captured: bool,
         toggle_held: bool,
         camera_stick: (f32, f32),
+        kbm: Kbm,
+    }
+
+    /// The keyboard and mouse layer's state between polls (`kbm`).
+    #[derive(Default)]
+    struct Kbm {
+        /// The mouse is ours now: hidden, clipped, feeding the pad.
+        active: bool,
+        /// Released with the toggle key until it is pressed again.
+        suspended: bool,
+        toggle_held: bool,
+        look: kbm::Look,
+        wheel: kbm::Wheel,
+        last_poll: Option<Instant>,
+        /// The screen rectangle the cursor is clipped to.
+        clip: Option<[i32; 4]>,
     }
 
     impl Source for Host {
@@ -1573,6 +1649,13 @@ mod host {
             if !*ENABLED {
                 return None;
             }
+            if kbm::enabled() && self.kbm.active {
+                // Raw motion feeds the camera; the recentred cursor would
+                // only show up here as jitter.
+                self.previous_cursor = None;
+                self.mouse = MouseState::default();
+                return None;
+            }
             let (mut point, mut rect) = (POINT::default(), RECT::default());
             let position = focused_window().and_then(|window| {
                 // SAFETY: all outputs are local and all coordinates use the same window.
@@ -1604,6 +1687,9 @@ mod host {
         }
 
         fn mouse_pad(&mut self) -> PadState {
+            if kbm::enabled() {
+                return self.kbm_pad();
+            }
             static ENABLED: LazyLock<bool> = LazyLock::new(|| {
                 std::env::var_os("VICTORY_MOUSE_CAMERA").is_none_or(|v| v != "0")
             });
@@ -1704,6 +1790,124 @@ mod host {
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
+        }
+    }
+
+    impl Host {
+        /// The mouse half of the keyboard and mouse layer: camera on the
+        /// right stick from Raw Input, mouse buttons and wheel as pad
+        /// buttons. Owns the cursor while our window is focused (hidden by
+        /// the window hook, clipped and recentred here); lets go on focus
+        /// loss, with the settings menu open, and with the toggle key.
+        fn kbm_pad(&mut self) -> PadState {
+            let cfg = &super::KEYMAP.kbm;
+            kbm::start_raw_input();
+            // Always drain, so a stale burst never lands on the next capture.
+            let (dx, dy, notches) = kbm::take_raw();
+            let state = &mut self.kbm;
+            let window = focused_window()
+                .filter(|_| !victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed));
+            // The toggle key, once per press (only while focused).
+            // SAFETY: plain key-state query.
+            let toggle = window.is_some()
+                && unsafe { GetAsyncKeyState(i32::from(cfg.toggle_vk)) } < 0;
+            if toggle && !state.toggle_held {
+                state.suspended = !state.suspended;
+                tracing::info!(suspended = state.suspended, "keyboard and mouse capture toggled");
+            }
+            state.toggle_held = toggle;
+            let Some(window) = window.filter(|_| !state.suspended) else {
+                if state.active {
+                    state.active = false;
+                    MOUSE_CAMERA_CAPTURED.store(false, Ordering::Relaxed);
+                    // SAFETY: null lifts the clip.
+                    unsafe { ClipCursor(std::ptr::null()) };
+                    state.clip = None;
+                    tracing::info!("keyboard and mouse capture released");
+                }
+                state.look.reset();
+                state.wheel.reset();
+                state.last_poll = None;
+                return PadState::default();
+            };
+            let now = Instant::now();
+            let dt = state.last_poll.map_or(0.008, |t| now.duration_since(t).as_secs_f32());
+            if !state.active {
+                // Motion from before the capture is not a camera move.
+                state.active = true;
+                state.look.reset();
+                state.wheel.reset();
+                MOUSE_CAMERA_CAPTURED.store(cfg.capture_cursor, Ordering::Relaxed);
+                tracing::info!("keyboard and mouse capture taken");
+            }
+            let first = state.last_poll.is_none();
+            state.last_poll = Some(now);
+            if cfg.capture_cursor {
+                capture_cursor(window, &mut state.clip);
+            }
+            let (right_x, right_y) = if first {
+                (0.0, 0.0)
+            } else {
+                state.look.step(cfg, dx, dy, dt)
+            };
+            let ms = super::now() / 1_000;
+            let (up, down) = state.wheel.step(notches.signum(), ms, cfg.wheel_ms);
+            let held = |vk: u16| {
+                // SAFETY: plain key-state query.
+                unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
+            };
+            let inputs = [
+                held(VK_LBUTTON),
+                held(VK_RBUTTON),
+                held(VK_MBUTTON),
+                held(VK_XBUTTON1),
+                held(VK_XBUTTON2),
+                up,
+                down,
+            ];
+            let mut pad = PadState::default();
+            let mut axes = [0.0_f32; 4];
+            for (input, _) in inputs.iter().enumerate().filter(|(_, down)| **down) {
+                for target in &super::KEYMAP.mouse[input] {
+                    press(&mut pad, &mut axes, *target);
+                }
+            }
+            axes[2] += right_x;
+            axes[3] += right_y;
+            set_axes(&mut pad, axes);
+            pad
+        }
+    }
+
+    /// Clips the cursor to the window's client area and keeps it at its
+    /// middle, so clicks never land outside and the cursor cannot leave.
+    fn capture_cursor(window: HWND, clip: &mut Option<[i32; 4]>) {
+        let mut rect = RECT::default();
+        // SAFETY: local output struct for our window.
+        if unsafe { GetClientRect(window, &mut rect) } == 0 || rect.right <= 0 || rect.bottom <= 0
+        {
+            return;
+        }
+        let (mut top_left, mut bottom_right) = (POINT::default(), POINT { x: rect.right, y: rect.bottom });
+        // SAFETY: points of our window's client area.
+        unsafe {
+            ClientToScreen(window, &mut top_left);
+            ClientToScreen(window, &mut bottom_right);
+        }
+        let area = [top_left.x, top_left.y, bottom_right.x, bottom_right.y];
+        if *clip != Some(area) {
+            let screen = RECT { left: area[0], top: area[1], right: area[2], bottom: area[3] };
+            // SAFETY: a valid rectangle; lifted again on release.
+            unsafe { ClipCursor(&screen) };
+            *clip = Some(area);
+        }
+        let middle = POINT { x: (area[0] + area[2]) / 2, y: (area[1] + area[3]) / 2 };
+        let mut at = POINT::default();
+        // SAFETY: local output struct; moving the cursor inside the clip.
+        unsafe {
+            if GetCursorPos(&mut at) != 0 && (at.x, at.y) != (middle.x, middle.y) {
+                SetCursorPos(middle.x, middle.y);
+            }
         }
     }
 
@@ -2291,5 +2495,50 @@ mod tests {
             out = o;
         }
         assert_eq!(out, (0.0, 0.0));
+    }
+    #[test]
+    fn mouse_section_sets_bindings_and_settings() {
+        let mut map = Keymap::defaults();
+        assert_eq!(map.mouse[0], vec![Target::RightTrigger]);
+        assert!(!map.kbm.enabled);
+        let (loaded, bad) = map.apply(
+            "[mouse]
+enabled = 1
+mouse_sens_x = 2
+sens_y = 0.5
+invert_y = 1
+LMB = RT|A
+RMB = none
+wheelup = RB
+bogus = 1
+lmb2 = A
+sens_x = zzz
+X1 = nonsense
+[foot]
+Z = X
+",
+        );
+        assert_eq!(loaded, 8, "{bad:?}");
+        assert_eq!(bad.len(), 4, "{bad:?}");
+        assert!(map.kbm.enabled && map.kbm.invert_y);
+        assert_eq!((map.kbm.sens_x, map.kbm.sens_y), (2.0, 0.5));
+        assert_eq!(map.mouse[0], vec![Target::RightTrigger, Target::Button(A)]);
+        assert!(map.mouse[1].is_empty());
+        assert_eq!(map.mouse[5], vec![Target::Button(RIGHT_SHOULDER)]);
+        assert_eq!(map.mouse[3], vec![Target::Button(LEFT_SHOULDER)]);
+        // The keyboard sections still work after a [mouse] one.
+        assert_eq!(pad_for(&map, &[b'Z'], FOOT).buttons, X);
+    }
+
+    #[test]
+    fn mouse_targets_press_like_keys() {
+        let mut pad = PadState::default();
+        let mut axes = [0.0_f32; 4];
+        press(&mut pad, &mut axes, Target::RightTrigger);
+        press(&mut pad, &mut axes, Target::Button(UP));
+        press(&mut pad, &mut axes, Target::Axis(2, 1.0));
+        press(&mut pad, &mut axes, Target::Axis(2, 1.0));
+        set_axes(&mut pad, axes);
+        assert_eq!((pad.right_trigger, pad.buttons, pad.right_x), (1.0, UP, 1.0));
     }
 }
