@@ -3327,6 +3327,9 @@ impl State {
         drop(_prof);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+            crate::ambient::seen(role, false);
+        }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && (if role == crate::ambient::Role::ScrubHdr {
                 crate::ambient::scrub_on()
@@ -5084,9 +5087,16 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
-            // The title dispatches `CS_UpdateHistory` and some HDR/bloom passes indirectly.
+            // The title dispatches `CS_UpdateHistory` and some HDR/bloom passes indirectly
+            // (and, with `VICTORY_AMBIENT_INDIRECT` on, the light kept and the resolve
+            // are followed there too: a stand-in that missed them kept a stale estimate).
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+                crate::ambient::seen(role, true);
+            }
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                && matches!(role, crate::ambient::Role::Reflections | crate::ambient::Role::ScrubHdr)
+                && (matches!(role, crate::ambient::Role::Reflections | crate::ambient::Role::ScrubHdr)
+                    || (crate::ambient::indirect_roles()
+                        && matches!(role, crate::ambient::Role::Radiance | crate::ambient::Role::Resolve)))
                 && (if role == crate::ambient::Role::ScrubHdr {
                     crate::ambient::scrub_on()
                 } else {

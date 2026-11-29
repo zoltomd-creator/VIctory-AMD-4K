@@ -189,6 +189,79 @@ fn ambient_floor() -> f32 {
     })
 }
 
+/// Whether a frame whose visible surfaces send out no light at all (the black
+/// frame of a cut or fade) leaves the mean of the light around as it was
+/// instead of making it black (`VICTORY_AMBIENT_HOLD_BLACK=0` turns it off;
+/// on by default).
+fn hold_black() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_HOLD_BLACK").is_none_or(|v| v != "0"))
+}
+
+/// After how many milliseconds without the light of visible surfaces kept
+/// ([`Role::Radiance`]) the estimate counts as stale, and the resolve's
+/// stand-in stops bounding what the title left by it
+/// (`VICTORY_AMBIENT_STALE_MS=<ms>`; default 1500; `0`: never stale, as before).
+fn stale_ms() -> u64 {
+    static SET: OnceLock<u64> = OnceLock::new();
+    *SET.get_or_init(|| parse_stale_ms(std::env::var("VICTORY_AMBIENT_STALE_MS").ok().as_deref()))
+}
+
+fn parse_stale_ms(set: Option<&str>) -> u64 {
+    match set.map(str::trim) {
+        None | Some("") => 1500,
+        Some(v) => v.parse().unwrap_or(1500),
+    }
+}
+
+/// Whether an estimate last kept at `last` (ms; 0: never) is stale at `now`.
+fn is_stale(now: u64, last: u64, stale_ms: u64) -> bool {
+    stale_ms > 0 && last > 0 && now.saturating_sub(last) > stale_ms
+}
+
+/// Whether the stand-in follows its roles' programs when the title
+/// dispatches them indirectly too (`VICTORY_AMBIENT_INDIRECT=0` turns it off:
+/// the light and the resolve on direct dispatches only, as before).
+pub(crate) fn indirect_roles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_INDIRECT").is_none_or(|v| v != "0"))
+}
+
+/// Times the roles' programs came, direct and indirect, since the last
+/// report (diagnostics).
+static ROLE_SEEN: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }, const { AtomicU64::new(0) }] }; 4];
+static STALE_RUNS: AtomicU64 = AtomicU64::new(0);
+static LAST_ROLE_REPORT: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a dispatch of a role's program; every 10 s the counts are logged.
+pub(crate) fn seen(role: Role, indirect: bool) {
+    let at = match role {
+        Role::Resolve => 0,
+        Role::Radiance => 1,
+        Role::Air => 2,
+        Role::Reflections => 3,
+        Role::ScrubHdr => return,
+    };
+    ROLE_SEEN[at][usize::from(indirect)].fetch_add(1, Ordering::Relaxed);
+    let now = crate::host::now_ms();
+    let last = LAST_ROLE_REPORT.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 10_000
+        && LAST_ROLE_REPORT.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let take = |i: usize, j: usize| ROLE_SEEN[i][j].swap(0, Ordering::Relaxed);
+        let since = now.saturating_sub(LAST_RADIANCE_MS.load(Ordering::Relaxed));
+        tracing::info!(
+            resolve = ?[take(0, 0), take(0, 1)],
+            radiance = ?[take(1, 0), take(1, 1)],
+            air = ?[take(2, 0), take(2, 1)],
+            reflections = ?[take(3, 0), take(3, 1)],
+            stale_resolves = STALE_RUNS.swap(0, Ordering::Relaxed),
+            ms_since_light_kept = since,
+            "the stand-in's programs in 10 s, [direct, indirect] dispatches"
+        );
+    }
+}
+
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
@@ -379,6 +452,12 @@ void mean() {
     float now_luma = dot(now, LUMA);
     if (now_luma > 3.0) now *= 3.0 / now_luma;
     bool was_bad = any(isnan(was.rgb)) || any(isinf(was.rgb)) || !(was.a > 0.0);
+#if HOLD_BLACK
+    // A frame whose surfaces send out no light at all (a cut's or a fade's
+    // black frame, a loading frame) tells nothing of the room: the mean is
+    // kept as it was instead of jumping to black (`VICTORY_AMBIENT_HOLD_BLACK`).
+    if (!was_bad && now_luma < 1e-4) { cells[CELLS] = float4(was.rgb, was.a + dt); return; }
+#endif
     // (`jump` > 0: a change of more than that factor either way is
     // followed at once, as a new room is.)
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
@@ -572,6 +651,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // `most` times it again: its history holds the place before.
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     float top = min(max(dot(found, LUMA) * bound, 1e-6), 6.0);
+    // `held` > 0.5 here: the estimate is stale (the light of visible surfaces
+    // has not been kept for a while, `VICTORY_AMBIENT_STALE_MS`): what the
+    // title left is not bounded by an estimate of a scene gone by.
+    if (held > 0.5) top = 6.0;
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     light[p] = pack(max(was, found));
@@ -686,7 +769,11 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(
+            &format!("#define {part}\n#define HOLD_BLACK {}\n{SOURCE}", u32::from(hold_black())),
+            entry,
+            s!("cs_5_1"),
+        )?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -808,6 +895,24 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = 2.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = reflect().to_bits();
+    if role == Role::Resolve {
+        // (The resolve's pass does not read `held`: there it says the
+        // estimate is stale.)
+        let now = crate::host::now_ms();
+        let stale = is_stale(now, LAST_RADIANCE_MS.load(Ordering::Relaxed), stale_ms());
+        static WAS_STALE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if WAS_STALE.swap(stale, Ordering::Relaxed) != stale {
+            tracing::info!(
+                stale,
+                ms_since_light_kept = now.saturating_sub(LAST_RADIANCE_MS.load(Ordering::Relaxed)),
+                "the indirect light's estimate went stale or fresh again (VICTORY_AMBIENT_STALE_MS)"
+            );
+        }
+        if stale {
+            STALE_RUNS.fetch_add(1, Ordering::Relaxed);
+        }
+        words[11] = if stale { 1.0f32 } else { 0.0f32 }.to_bits();
+    }
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
@@ -1026,6 +1131,23 @@ mod tests {
             parse_settle("180, 2.5, 1.5"),
             Some(Settle { ms: 180.0, jump: 2.5, fresh: 1.5 })
         );
+    }
+
+    #[test]
+    fn staleness() {
+        assert_eq!(parse_stale_ms(None), 1500);
+        assert_eq!(parse_stale_ms(Some("")), 1500);
+        assert_eq!(parse_stale_ms(Some(" 800 ")), 800);
+        assert_eq!(parse_stale_ms(Some("0")), 0);
+        assert_eq!(parse_stale_ms(Some("x")), 1500);
+        // Never kept: not stale (the resolve's pass does not run then anyway).
+        assert!(!is_stale(10_000, 0, 1500));
+        assert!(!is_stale(10_000, 9_000, 1500));
+        assert!(is_stale(10_000, 8_000, 1500));
+        // Off.
+        assert!(!is_stale(100_000, 1, 0));
+        // A clock that went back is not stale.
+        assert!(!is_stale(5, 10, 1500));
     }
 
     #[test]
