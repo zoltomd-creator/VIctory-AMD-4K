@@ -2880,6 +2880,9 @@ fn host_texture_as(
     crate::host::name(&texture, || {
         format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
     });
+    if !reserved && let Some(keep) = crate::residency::texture_keep(d.flags, crate::residency::priority_mode()) {
+        crate::residency::prioritize(&host.device, &texture, keep);
+    }
     Ok((texture, false))
 }
 

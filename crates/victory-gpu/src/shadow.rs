@@ -828,6 +828,12 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
+    // (Spare buffers taken above keep the priority they were made with.)
+    if let Some(made) = &buffer
+        && let Some(keep) = crate::residency::card_copy_keep(crate::residency::priority_mode())
+    {
+        crate::residency::prioritize(&host.device, made, keep);
+    }
     buffer
 }
 

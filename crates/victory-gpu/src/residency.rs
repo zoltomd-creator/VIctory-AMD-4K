@@ -270,9 +270,131 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+/// Which copies the system should keep in the card's memory longest when the
+/// process is over its budget there (`VICTORY_RESIDENCY_PRIORITY`; unset or 0:
+/// none set, as before). Over budget (12.9 of 11.0 GB in a 72-minute play)
+/// the system moves allocations of its own choosing to the PC's memory, render
+/// targets as readily as textures nobody looked at for minutes; each move
+/// costs the frame, and what moved is read over the bus and held in the PC's
+/// memory as "GPU shared". With `1` the copies the host renders to or writes
+/// (render targets, depth, unordered access) and the card copies of title
+/// buffers are marked high; with `2` the blocks textures the title fills are
+/// cut from are also marked low, so they go first. Only a hint to the system:
+/// nothing is freed, made or refused here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Keep {
+    High,
+    Low,
+}
+
+fn priority_mode_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
+/// `VICTORY_RESIDENCY_PRIORITY`: 0 (default), 1 or 2 ([`Keep`]).
+pub(crate) fn priority_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = priority_mode_of(std::env::var("VICTORY_RESIDENCY_PRIORITY").ok().as_deref());
+        if mode != 0 {
+            tracing::info!(
+                mode,
+                "residency priorities (VICTORY_RESIDENCY_PRIORITY): host-written textures and card copies high; texture blocks low with 2"
+            );
+        }
+        mode
+    })
+}
+
+/// The priority of a host texture made with host resource flags `flags`
+/// (1 render target, 2 depth, 4 unordered access): high for one the host
+/// writes, none for one the title fills.
+pub(crate) fn texture_keep(flags: u32, mode: u8) -> Option<Keep> {
+    (mode >= 1 && flags & 7 != 0).then_some(Keep::High)
+}
+
+/// The priority of a card copy of a title buffer.
+pub(crate) fn card_copy_keep(mode: u8) -> Option<Keep> {
+    (mode >= 1).then_some(Keep::High)
+}
+
+/// The priority of a block textures the title fills are cut from.
+pub(crate) fn texture_block_keep(mode: u8) -> Option<Keep> {
+    (mode >= 2).then_some(Keep::Low)
+}
+
+/// Marked so far: high, low, refused by the system.
+static PRIORITIES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Gives `object` (a resource or heap) the priority `keep`; said on the 1st,
+/// 2nd, 4th.. time.
+pub(crate) fn prioritize<T: windows::core::Interface>(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    object: &T,
+    keep: Keep,
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW, ID3D12Device1, ID3D12Pageable,
+    };
+    use windows::core::Interface as _;
+    let (Ok(device), Ok(pageable)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        PRIORITIES[2].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let (priority, which) = match keep {
+        Keep::High => (D3D12_RESIDENCY_PRIORITY_HIGH, 0),
+        Keep::Low => (D3D12_RESIDENCY_PRIORITY_LOW, 1),
+    };
+    let objects = [Some(pageable)];
+    // SAFETY: one live pageable object and one priority, as counted.
+    let set = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), &priority) };
+    let which = if set.is_ok() { which } else { 2 };
+    let n = PRIORITIES[which].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            high = PRIORITIES[0].load(Ordering::Relaxed),
+            low = PRIORITIES[1].load(Ordering::Relaxed),
+            refused = PRIORITIES[2].load(Ordering::Relaxed),
+            "residency priorities set so far (VICTORY_RESIDENCY_PRIORITY)"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn residency_priorities_mark_host_written_copies_high_and_blocks_low_only_when_asked() {
+        assert_eq!(priority_mode_of(None), 0);
+        assert_eq!(priority_mode_of(Some("0")), 0);
+        assert_eq!(priority_mode_of(Some(" 1 ")), 1);
+        assert_eq!(priority_mode_of(Some("2")), 2);
+        assert_eq!(priority_mode_of(Some("yes")), 0);
+        // Off: nothing marked.
+        for flags in [0, 1, 2, 4, 7, 8] {
+            assert_eq!(texture_keep(flags, 0), None);
+        }
+        assert_eq!(card_copy_keep(0), None);
+        assert_eq!(texture_block_keep(0), None);
+        // Render target, depth, unordered access: high; filled (or denied
+        // shader access alone): none.
+        for mode in [1, 2] {
+            assert_eq!(texture_keep(1, mode), Some(Keep::High));
+            assert_eq!(texture_keep(2, mode), Some(Keep::High));
+            assert_eq!(texture_keep(4, mode), Some(Keep::High));
+            assert_eq!(texture_keep(2 | 8, mode), Some(Keep::High));
+            assert_eq!(texture_keep(0, mode), None);
+            assert_eq!(texture_keep(8, mode), None);
+            assert_eq!(card_copy_keep(mode), Some(Keep::High));
+        }
+        assert_eq!(texture_block_keep(1), None);
+        assert_eq!(texture_block_keep(2), Some(Keep::Low));
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {
