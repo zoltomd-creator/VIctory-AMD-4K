@@ -570,6 +570,22 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     Some(texture.clone())
 }
 
+/// The stand-in of a slot whose view the host cannot make (yet), or that
+/// was evicted: the neutral grey of [`neutral_for`] for a 2D texture's view,
+/// so it samples (0.5, 0.5, 0.5, 0.5) instead of (0, 0, 0, 0), which read as
+/// black albedo or green YCoCg/BC5; a null view of its kind otherwise.
+/// `VICTORY_NEUTRAL_WAITING=0`: always the null view, as before (VIctory-NVIDIA
+/// c9c5354).
+fn waiting_stand_in(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_NEUTRAL_WAITING").is_none_or(|v| v != "0")) {
+        neutral_for(view, at)
+    } else {
+        null_for(view, at);
+        None
+    }
+}
+
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
 /// Texture slots whose `ahead` copy-queue upload failed or returned incomplete:
@@ -2877,13 +2893,16 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
-        }
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => waiting_stand_in(&view, self.at(index)),
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -3188,12 +3207,10 @@ impl HostHeap {
     /// Like [`HostHeap::make_at`], holding dynamic-slot resources on `list`.
     pub(crate) fn make_at_for(&self, list: &crate::host::HostList, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
-        if kept.is_none() {
-            null_for(view, self.at(index));
-        }
+        let stand_in = if kept.is_none() { waiting_stand_in(view, self.at(index)) } else { None };
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        let res = kept.flatten();
+        let res = kept.flatten().or(stand_in);
         self.dynamic_keep(list, index, res.as_ref());
     }
 
@@ -4047,14 +4064,16 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-            }
+            let stand_in = if kept.is_none() && !self.sampler {
+                waiting_stand_in(&view, self.at(index))
+            } else {
+                None
+            };
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(stand_in));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);

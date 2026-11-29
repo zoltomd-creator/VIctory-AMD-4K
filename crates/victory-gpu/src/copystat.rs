@@ -842,6 +842,16 @@ fn log_memory() {
             WALKING.store(false, Relaxed);
         }
     }
+    // Textures the card had no room for are asked for again instead of
+    // staying without a host copy for the run (`VICTORY_NO_ROOM_AGAIN=0` off).
+    let no_room = crate::resource::NOT_MADE_FOR_NOW.load(Relaxed);
+    if no_room > 0 {
+        tracing::info!(
+            "host textures the card had no room for when asked: {} times since the start, {} of them made on a later use",
+            no_room,
+            crate::resource::MADE_AFTER_NO_ROOM.load(Relaxed),
+        );
+    }
     let kept = crate::pipeline::kept();
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
